@@ -43,6 +43,7 @@ export class MahoragaArena3DGame {
     this.modeIdx = 0;
     this.bossAggressive = true;
     this.showAiOverlay = false;
+    this.showMoveGuide = false;
     this.levelIdx = 0;
     this.totalHits = 0;
     this.seatMode = false;
@@ -51,6 +52,8 @@ export class MahoragaArena3DGame {
     this._btnCleaveRect = { x: config.WIDTH - 244, y: 122, w: 214, h: 24 };
     this._btnDashRect = { x: config.WIDTH - 244, y: 150, w: 214, h: 24 };
     this._btnBfRect = { x: config.WIDTH - 244, y: 178, w: 214, h: 24 };
+    this._btnSoundRect = { x: config.WIDTH - 244, y: 206, w: 214, h: 24 };
+    this._btnGuideRect = { x: config.WIDTH - 244, y: 234, w: 214, h: 24 };
     this._btnModeRect = { x: config.WIDTH / 2 - 150, y: 14, w: 300, h: 22 };
 
     this.keys = new Set();
@@ -264,6 +267,13 @@ export class MahoragaArena3DGame {
       else if (this._inRect(pt, this._btnCleaveRect)) this._triggerCursedCleave();
       else if (this._inRect(pt, this._btnDashRect)) this._triggerShadowDash();
       else if (this._inRect(pt, this._btnBfRect)) this._triggerBlackFlash();
+      else if (this._inRect(pt, this._btnSoundRect)) {
+        const muted = this.sound.toggleMute();
+        this.adaptBannerText = muted ? "SOUND MUTED" : "SOUND ENABLED";
+        this.adaptBannerTimer = 1.5;
+      } else if (this._inRect(pt, this._btnGuideRect)) {
+        this.showMoveGuide = !this.showMoveGuide;
+      }
       else if (this._inRect(pt, this._btnModeRect)) {
         this.modeIdx = (this.modeIdx + 1) % MODES.length;
         this.resetMatch();
@@ -304,6 +314,13 @@ export class MahoragaArena3DGame {
     }
     if (code === "KeyZ") { this._toggleSeatMode(); return; }
     if (code === "KeyH") { this.showAiOverlay = !this.showAiOverlay; return; }
+    if (code === "Slash" || code === "F1") { this.showMoveGuide = !this.showMoveGuide; return; }
+    if (code === "KeyN") {
+      const muted = this.sound.toggleMute();
+      this.adaptBannerText = muted ? "SOUND MUTED" : "SOUND ENABLED";
+      this.adaptBannerTimer = 1.5;
+      return;
+    }
     if (code === "Space" && this.calibrating) {
       if (this.calibPhase === "MARK_BODY") {
         this.tracker.finalizeBodyMark();
@@ -907,7 +924,14 @@ export class MahoragaArena3DGame {
       return;
     }
 
-    if (Math.hypot(this.bx - this.px, this.bz - this.pz) > config.STRIKE_REACH_3D) {
+    const distToBoss = Math.hypot(this.bx - this.px, this.bz - this.pz);
+    if (distToBoss > config.STRIKE_REACH_3D && distToBoss <= config.STRIKE_REACH_3D + 55.0) {
+      // Subtle step-in lunge assist so close-range webcam punches don't whiff by a few pixels
+      const step = distToBoss - config.STRIKE_REACH_3D + 14.0;
+      const dxL = this.bx - this.px, dzL = this.bz - this.pz;
+      this.px += (dxL / distToBoss) * step;
+      this.pz += (dzL / distToBoss) * step;
+    } else if (distToBoss > config.STRIKE_REACH_3D + 55.0) {
       if (!this.keyboardMode && this.hasEnergyPowers && this.playerEnergy >= config.CLEAVE_COST) this._triggerCursedCleave();
       else this.sound.play("punch_light");
       return;
@@ -1874,6 +1898,8 @@ export class MahoragaArena3DGame {
       [this._btnCleaveRect, "[G] CLEAVE  (Slash / Click)", cleaveOk ? config.GOLD_BRIGHT : "#6e788a"],
       [this._btnDashRect, "[Shift] DASH (Lean / Click)", dashOk ? config.CYAN : "#6e788a"],
       [this._btnBfRect, bfLabel, bfOk ? config.VIOLET : (this.hasBlackFlash ? config.GOLD : "#6e788a")],
+      [this._btnSoundRect, `[N] SOUND: ${this.sound.muted ? "MUTED" : "ON"}`, this.sound.muted ? config.CRIMSON : "#32eb82"],
+      [this._btnGuideRect, `[?] MOVES & COMBOS`, this.showMoveGuide ? config.GOLD_BRIGHT : config.CYAN_DIM],
     ];
     ctx.textAlign = "left";
     ctx.font = "bold 12px Consolas";
@@ -1887,10 +1913,46 @@ export class MahoragaArena3DGame {
       ctx.fillText(txt, rect.x + 8, rect.y + 16);
     }
 
+    if (this.showMoveGuide) this._drawMoveGuideOverlay();
+
     ctx.textAlign = "center";
     ctx.font = "bold 12px Consolas";
     ctx.fillStyle = "#919baf";
-    ctx.fillText("[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [G]Cleave  [Shift]Dash  [P]Recalib  [H]AI  [M]Mode", config.WIDTH / 2, config.HEIGHT - 14);
+    ctx.fillText("[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [B]BlackFlash  [G]Cleave  [N]Mute  [?]Moves  [P]Recalib", config.WIDTH / 2, config.HEIGHT - 14);
+  }
+
+  _drawMoveGuideOverlay() {
+    const ctx = this.ctx;
+    const w = 520, h = 250, x = config.WIDTH / 2 - w / 2, y = 112;
+    ctx.fillStyle = "rgba(8, 12, 22, 0.92)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = config.GOLD_BRIGHT;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+
+    ctx.textAlign = "center";
+    ctx.font = "bold 15px Consolas";
+    ctx.fillStyle = config.GOLD_BRIGHT;
+    ctx.fillText("TECHNIQUES, COMBOS & WEBCAM GESTURES", x + w / 2, y + 26);
+
+    ctx.textAlign = "left";
+    ctx.font = "12px Consolas";
+    const rows = [
+      [config.VIOLET, "BLACK FLASH (10 Hits, 40 EN): 2-Hand Forward Thrust  |  [B]"],
+      [config.VIOLET, "4-HIT BLACK FLASH COMBO: L Jab -> R Cross -> L Hook -> Upper"],
+      [config.CYAN, "CURSED CLEAVE (30 EN): Horizontal Arm Slash  |  [G]"],
+      [config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Hold Wrists Together 0.8s  |  [Y]"],
+      [config.CRIMSON, "DOMAIN EXPANSION (16 Hits, 75 EN): Hold Both Hands High 0.8s  |  [T]"],
+      [config.GOLD, "COMBOS: L+R+HL (Void Burst) | L+R+U (Rising Dragon) | HL+HR+U (Typhoon)"],
+      ["#32eb82", "DEFENSE: Hands at Nose = Guard/Parry  |  Tilt L/R = Slip  |  Drop = Duck"],
+    ];
+    rows.forEach(([col, txt], i) => {
+      ctx.fillStyle = col;
+      ctx.fillText(txt, x + 20, y + 56 + i * 24);
+    });
+    ctx.textAlign = "center";
+    ctx.fillStyle = config.GRAY;
+    ctx.fillText("Press [?] or click [?] MOVES & COMBOS to close", x + w / 2, y + h - 14);
   }
 
   _drawCalibrationOverlay(snapshot) {
@@ -1949,7 +2011,8 @@ export class MahoragaArena3DGame {
 
       ctx.font = "12px Consolas";
       ctx.fillStyle = config.CYAN_DIM;
-      ctx.fillText("[SPACE] Lock Body Now   |   [Z] Seat Mode   |   [TAB] Keyboard Mode", x + w / 2, y + h - 18);
+      const audioHint = (!this.sound.isUnlocked && !this.sound.muted) ? "   |   Click anywhere for Sound" : "";
+      ctx.fillText(`[SPACE] Lock Body Now   |   [Z] Seat Mode   |   [TAB] Keyboard Mode${audioHint}`, x + w / 2, y + h - 18);
       return;
     }
 

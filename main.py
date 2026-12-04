@@ -166,12 +166,15 @@ class MahoragaArena3DGame:
         self.mode_idx = 0
         self.boss_aggressive = True
         self.show_ai_overlay = False
+        self.show_move_guide = False
         self.level_idx = 0
         self.total_hits = 0
         self.seat_mode = False
         self._btn_seat_rect = pygame.Rect(config.WIDTH - 244, 94, 214, 24)
         self._btn_cleave_rect = pygame.Rect(config.WIDTH - 244, 122, 214, 24)
         self._btn_dash_rect = pygame.Rect(config.WIDTH - 244, 150, 214, 24)
+        self._btn_bf_rect = pygame.Rect(config.WIDTH - 244, 178, 214, 24)
+        self._btn_guide_rect = pygame.Rect(config.WIDTH - 244, 206, 214, 24)
         self.profile_calibrated = self._load_calib_profile()
         self.leaderboard = self._load_leaderboard()
 
@@ -187,6 +190,8 @@ class MahoragaArena3DGame:
                         data.get("baseline_nose_y"),
                         data.get("baseline_torso_x"),
                         data.get("arm_span"),
+                        data.get("shoulder_width"),
+                        data.get("torso_height"),
                     )
                     return True
         except (OSError, ValueError, TypeError):
@@ -345,8 +350,12 @@ class MahoragaArena3DGame:
         self._boss_recoil = 0.0
 
         self.calibrating = self.sandbox_mode == "BOSS FIGHT" and not keep_progression and not self.profile_calibrated
+        self.calib_phase = "MARK_BODY"
         self.calibration_timer = config.CALIBRATION_DURATION
         self.calib_done = {"JAB": False, "HOOK": False, "UPPER": False, "GUARD": False}
+        self._prev_snapshot_lean_x = 0.0
+        if self.calibrating:
+            self.tracker.begin_body_mark()
         self.drill_idx = 0
         self.drill_step = 0
         self.drills_completed = 0
@@ -419,6 +428,10 @@ class MahoragaArena3DGame:
                         self._trigger_cursed_cleave()
                     elif self._btn_dash_rect.collidepoint(event.pos):
                         self._trigger_shadow_dash()
+                    elif self._btn_bf_rect.collidepoint(event.pos):
+                        self._trigger_black_flash()
+                    elif self._btn_guide_rect.collidepoint(event.pos):
+                        self.show_move_guide = not self.show_move_guide
                     else:
                         self.dragging_mouse = True
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -478,21 +491,33 @@ class MahoragaArena3DGame:
         if key == pygame.K_h:
             self.show_ai_overlay = not self.show_ai_overlay
             return True
+        if key in (pygame.K_SLASH, pygame.K_F1):
+            self.show_move_guide = not self.show_move_guide
+            return True
         if key == pygame.K_z:
             self._toggle_seat_mode()
             return True
         if key == pygame.K_SPACE and self.calibrating:
-            self.calibrating = False
-            self.tracker.calibrate()
-            self._save_calib_profile()
-            self.adapt_banner_text = "CALIBRATION COMPLETE — FIGHT!"
-            self.adapt_banner_timer = 2.0
+            if self.calib_phase == "MARK_BODY":
+                self.tracker.finalize_body_mark()
+                self._save_calib_profile()
+                self.calib_phase = "WARMUP"
+                self.calibration_timer = config.CALIBRATION_DURATION
+                self.adapt_banner_text = "BODY MARKED! QUICK MOVE CHECK (OR [SPACE])"
+                self.adapt_banner_timer = 2.0
+            else:
+                self.calibrating = False
+                self._save_calib_profile()
+                self.adapt_banner_text = "CALIBRATION COMPLETE — FIGHT!"
+                self.adapt_banner_timer = 2.0
             return True
         if key == pygame.K_p:
             self.calibrating = True
+            self.calib_phase = "MARK_BODY"
             self.calibration_timer = config.CALIBRATION_DURATION
             self.calib_done = {"JAB": False, "HOOK": False, "UPPER": False, "GUARD": False}
-            self.adapt_banner_text = "RECALIBRATING POSE..."
+            self.tracker.begin_body_mark()
+            self.adapt_banner_text = "RECALIBRATING BODY & POSE..."
             self.adapt_banner_timer = 2.0
             return True
         if key == pygame.K_r:
@@ -601,16 +626,35 @@ class MahoragaArena3DGame:
 
     def _update_calibration(self, dt: float, snapshot: PoseSnapshot) -> None:
         self.elapsed += dt
+        self.camera.target = (0.0, 95.0, 0.0)
+        self._update_visuals_only(dt)
+
+        if self.calib_phase == "MARK_BODY":
+            if not snapshot.camera_available and not snapshot.camera_initializing:
+                self.calibrating = False
+                self.keyboard_mode = True
+                self.adapt_banner_text = "NO WEBCAM — KEYBOARD MODE ACTIVE"
+                self.adapt_banner_timer = 2.2
+                return
+            prog = self.tracker.get_body_mark_progress()
+            if prog["progress"] >= 1.0:
+                self.tracker.finalize_body_mark()
+                self._save_calib_profile()
+                self.calib_phase = "WARMUP"
+                self.calibration_timer = config.CALIBRATION_DURATION
+                self.tracker.pop_moves()
+                self.sound.play("mimic_chime")
+                self.adapt_banner_text = "BODY MARKED! QUICK MOVE CHECK (OR [SPACE])"
+                self.adapt_banner_timer = 2.2
+            return
+
         self.calibration_timer -= dt
         if snapshot.is_guarding or (self.keyboard_mode and pygame.key.get_pressed()[pygame.K_f]):
             self.calib_done["GUARD"] = True
         for tok in self.tracker.pop_moves():
             self._mark_calib_token(tok)
-        self.camera.target = (0.0, 95.0, 0.0)
-        self._update_visuals_only(dt)
         if all(self.calib_done.values()) or self.calibration_timer <= 0.0:
             self.calibrating = False
-            self.tracker.calibrate()
             self._save_calib_profile()
             self.sound.play("wheel_spin")
             self.adapt_banner_text = "DOJO CALIBRATION COMPLETE — MAHORAGA AWAKENS!"
@@ -815,12 +859,15 @@ class MahoragaArena3DGame:
             self.tracker.pop_moves()
         else:
             rx, rz = math.cos(self.p_yaw), -math.sin(self.p_yaw)
-            self.px += rx * snapshot.lean_x * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
-            self.pz += rz * snapshot.lean_x * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+            if abs(snapshot.lean_x) >= 0.20:
+                eff_lean = (abs(snapshot.lean_x) - 0.20) / 0.80 * (1.0 if snapshot.lean_x > 0 else -1.0)
+                self.px += rx * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+                self.pz += rz * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
             self.player_lean_x = snapshot.lean_x
             is_guarding, is_crouching = snapshot.is_guarding, snapshot.is_crouching
             if (
-                abs(snapshot.lean_x) >= 0.72
+                abs(snapshot.lean_x) >= 0.78
+                and abs(self._prev_snapshot_lean_x) < 0.78
                 and self.auto_dash_cooldown <= 0.0
                 and self.dash_timer <= 0.0
                 and self.has_energy_powers
@@ -835,6 +882,7 @@ class MahoragaArena3DGame:
                 self.auto_dash_cooldown = 0.90
                 self.sound.play("dodge_whoosh")
                 self.floating_texts.append(FloatingText3D(self.px, 175.0 + self.py, self.pz, 35.0, "WEBCAM DASH!", config.CYAN, 0.8, 0.8))
+            self._prev_snapshot_lean_x = snapshot.lean_x
             if snapshot.purple_hold_progress > 0.50:
                 if not self._purple_charge_sound_played:
                     self._purple_charge_sound_played = True
@@ -1037,7 +1085,12 @@ class MahoragaArena3DGame:
             self.sound.play("punch_heavy" if token in ("H_L", "H_R", "U") else "punch_light")
             return
 
-        if math.hypot(self.bx - self.px, self.bz - self.pz) > config.STRIKE_REACH_3D:
+        dist_to_boss = math.hypot(self.bx - self.px, self.bz - self.pz)
+        if config.STRIKE_REACH_3D < dist_to_boss <= config.STRIKE_REACH_3D + 55.0:
+            step = dist_to_boss - config.STRIKE_REACH_3D + 14.0
+            self.px += ((self.bx - self.px) / dist_to_boss) * step
+            self.pz += ((self.bz - self.pz) / dist_to_boss) * step
+        elif dist_to_boss > config.STRIKE_REACH_3D + 55.0:
             if not self.keyboard_mode and self.has_energy_powers and self.player_energy >= config.CLEAVE_COST:
                 self._trigger_cursed_cleave()
             else:
@@ -2002,10 +2055,18 @@ class MahoragaArena3DGame:
         # Visual Shortcut Pills (Clickable + Hotkey / Webcam Gesture Hints)
         cleave_ok = self.has_energy_powers and self.player_energy >= config.CLEAVE_COST
         dash_ok = self.has_energy_powers and self.player_energy >= config.DASH_COST
+        bf_ok = self.has_black_flash and self.player_energy >= config.BLACK_FLASH_COST
+        bf_lbl = (
+            f"[B] BLACK FLASH ({self.total_hits}/{config.UNLOCK_BLACK_FLASH_HITS} HITS)"
+            if not self.has_black_flash
+            else ("[B] BLACK FLASH (2-Hand / Click)" if bf_ok else "[B] BLACK FLASH (Need 40 EN)")
+        )
         pills = (
             (self._btn_seat_rect, f"[Z] SEAT MODE: {'ON' if self.seat_mode else 'OFF'}", (50, 235, 130) if self.seat_mode else config.CYAN_DIM),
             (self._btn_cleave_rect, "[G] CLEAVE  (Slash / Click)", config.GOLD_BRIGHT if cleave_ok else (110, 120, 138)),
             (self._btn_dash_rect, "[Shift] DASH (Lean / Click)", config.CYAN if dash_ok else (110, 120, 138)),
+            (self._btn_bf_rect, bf_lbl, config.VIOLET if bf_ok else (config.GOLD if self.has_black_flash else (110, 120, 138))),
+            (self._btn_guide_rect, "[?] MOVES & COMBOS", config.GOLD_BRIGHT if self.show_move_guide else config.CYAN_DIM),
         )
         for rect, txt, col in pills:
             pygame.draw.rect(self.screen, (14, 18, 30), rect, border_radius=5)
@@ -2013,12 +2074,61 @@ class MahoragaArena3DGame:
             ps = self.font_xs.render(txt, True, col)
             self.screen.blit(ps, (rect.x + 8, rect.y + 4))
 
+        if self.show_move_guide:
+            self._draw_move_guide_overlay()
+
         # Controls Footer
-        footer = "[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [G]Cleave  [Shift]Dash  [P]Recalib  [H]AI  [M]Mode"
+        footer = "[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [B]BlackFlash  [G]Cleave  [?]Moves  [P]Recalib"
         ft_s = self.font_xs.render(footer, True, (145, 155, 175))
         self.screen.blit(ft_s, (config.WIDTH // 2 - ft_s.get_width() // 2, config.HEIGHT - 26))
 
+    def _draw_move_guide_overlay(self) -> None:
+        w, h = 520, 240
+        x, y = config.WIDTH // 2 - w // 2, 112
+        panel = pygame.Surface((w, h), pygame.SRCALPHA)
+        panel.fill((8, 12, 22, 235))
+        self.screen.blit(panel, (x, y))
+        pygame.draw.rect(self.screen, config.GOLD_BRIGHT, (x, y, w, h), 2, border_radius=8)
+        t = self.font_sm.render("TECHNIQUES, COMBOS & WEBCAM GESTURES", True, config.GOLD_BRIGHT)
+        self.screen.blit(t, (x + w // 2 - t.get_width() // 2, y + 12))
+        rows = (
+            (config.VIOLET, "BLACK FLASH (10 Hits, 40 EN): 2-Hand Forward Thrust  |  [B]"),
+            (config.VIOLET, "4-HIT BLACK FLASH COMBO: L Jab -> R Cross -> L Hook -> Upper"),
+            (config.CYAN, "CURSED CLEAVE (30 EN): Horizontal Arm Slash  |  [G]"),
+            (config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Hold Wrists Together 0.8s  |  [Y]"),
+            (config.CRIMSON, "DOMAIN EXPANSION (16 Hits, 75 EN): Hold Hands High 0.8s  |  [T]"),
+            (config.GOLD, "COMBOS: L+R+HL (Void Burst) | L+R+U (Rising Dragon) | HL+HR+U"),
+            ((50, 235, 130), "DEFENSE: Hands at Nose = Guard/Parry  |  Tilt L/R = Slip  |  Drop = Duck"),
+        )
+        for i, (col, txt) in enumerate(rows):
+            self.screen.blit(self.font_xs.render(txt, True, col), (x + 18, y + 48 + i * 24))
+
     def _draw_calibration_overlay(self) -> None:
+        if self.calib_phase == "MARK_BODY":
+            w, h = 520, 220
+            x, y = config.WIDTH // 2 - w // 2, config.HEIGHT // 2 - h // 2
+            panel = pygame.Surface((w, h), pygame.SRCALPHA)
+            panel.fill((8, 12, 22, 230))
+            self.screen.blit(panel, (x, y))
+            pygame.draw.rect(self.screen, config.GOLD_BRIGHT, (x, y, w, h), 2, border_radius=8)
+            t = self.font_sm.render("STEP 1/2: MARK YOUR BODY & CAMERA", True, config.GOLD_BRIGHT)
+            self.screen.blit(t, (x + w // 2 - t.get_width() // 2, y + 16))
+            sub = self.font_xs.render("Stand or sit in your neutral guard stance & hold still", True, config.WHITE)
+            self.screen.blit(sub, (x + w // 2 - sub.get_width() // 2, y + 48))
+            prog = self.tracker.get_body_mark_progress()
+            bw, bh, bx, by = 360, 18, x + (w - 360) // 2, y + 92
+            pygame.draw.rect(self.screen, (22, 28, 46), (bx, by, bw, bh))
+            pygame.draw.rect(self.screen, (50, 235, 130) if prog["stable"] else config.GOLD, (bx, by, int(bw * prog["progress"]), bh))
+            pygame.draw.rect(self.screen, config.CYAN_DIM, (bx, by, bw, bh), 1)
+            st_txt = "NO BODY DETECTED — STEP INTO FRAME" if not prog["pose_detected"] else (
+                f"MARKING BODY PROPORTIONS... {int(prog['progress'] * 100)}%" if prog["stable"] else "HOLD STILL TO LOCK NEUTRAL POSE..."
+            )
+            st = self.font_xs.render(st_txt, True, (50, 235, 130) if prog["stable"] else config.GOLD_BRIGHT)
+            self.screen.blit(st, (x + w // 2 - st.get_width() // 2, by + 30))
+            hint = self.font_xs.render("[SPACE] Lock Body Now   |   [Z] Seat Mode   |   [TAB] Keyboard Mode", True, config.CYAN_DIM)
+            self.screen.blit(hint, (x + w // 2 - hint.get_width() // 2, y + h - 30))
+            return
+
         w, h = 440, 195
         x, y = config.WIDTH // 2 - w // 2, config.HEIGHT - 265
         panel = pygame.Surface((w, h), pygame.SRCALPHA)

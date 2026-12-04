@@ -3,9 +3,20 @@ export class SoundSynth {
     this.ctx = null;
     this.buffers = {};
     this.sampleRate = 44100;
+    this.muted = false;
     this._unlockBound = () => this.unlock();
     window.addEventListener("pointerdown", this._unlockBound, { once: true });
     window.addEventListener("keydown", this._unlockBound, { once: true });
+  }
+
+  get isUnlocked() {
+    return !!(this.ctx && this.ctx.state === "running");
+  }
+
+  toggleMute() {
+    this.muted = !this.muted;
+    if (!this.muted) this.unlock();
+    return this.muted;
   }
 
   unlock() {
@@ -20,7 +31,7 @@ export class SoundSynth {
   }
 
   play(name) {
-    if (!this.ctx || !this.buffers[name]) return;
+    if (this.muted || !this.ctx || !this.buffers[name]) return;
     if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
     const src = this.ctx.createBufferSource();
     src.buffer = this.buffers[name];
