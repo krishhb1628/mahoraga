@@ -655,8 +655,8 @@ export class MahoragaArena3DGame {
     } else {
       const rx = Math.cos(this.pYaw), rz = -Math.sin(this.pYaw);
       // Only strafe world position on an intentional slip/lean (prevents idle drift)
-      if (Math.abs(snapshot.leanX) >= 0.30) {
-        const effLean = (Math.abs(snapshot.leanX) - 0.30) / 0.70 * Math.sign(snapshot.leanX);
+      if (Math.abs(snapshot.leanX) >= 0.20) {
+        const effLean = (Math.abs(snapshot.leanX) - 0.20) / 0.80 * Math.sign(snapshot.leanX);
         this.px += rx * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
         this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
       }
@@ -1436,8 +1436,10 @@ export class MahoragaArena3DGame {
         ay = 0.5 * (lms.left_hip[1] + lms.right_hip[1]);
       }
       const personScale = Math.max(160, Math.min(340, 44.0 / Math.max(0.10, snapshot.baselineShoulderWidth || 0.22)));
+      const leanVisual = snapshot.leanX * 26.0;
       for (const [k, [nx, ny]] of Object.entries(lms)) {
-        joints[k] = this._localToWorld(this.px, this.py, this.pz, this.pYaw, (nx - ax) * personScale, baseY - (ny - ay) * personScale, k.includes("wrist") ? 14 : 0);
+        const upperLean = k.includes("hip") || k.includes("knee") || k.includes("foot") ? 0.0 : leanVisual;
+        joints[k] = this._localToWorld(this.px, this.py, this.pz, this.pYaw, (nx - ax) * personScale + upperLean, baseY - (ny - ay) * personScale, k.includes("wrist") ? 14 : 0);
       }
       if (this.seatMode) {
         joints.left_hip = this._localToWorld(this.px, this.py, this.pz, this.pYaw, -18, 88, 0);

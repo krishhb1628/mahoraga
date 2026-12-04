@@ -379,40 +379,40 @@ export class VisionTracker {
     if (this._baselineNoseY === null) this._baselineNoseY = nose[1];
     if (this._baselineTorsoX === null) this._baselineTorsoX = torsoMidX;
 
-    // Track if the user's torso is stationary; if they sit/stand still in a new
-    // spot for >0.75s, smoothly recenter _baselineTorsoX so they never get stuck
-    // in a permanent SLIP/DASH state.
+    // Track if the user's torso is completely stationary; only auto-recenter after
+    // 4.0s of stillness so normal 0.3-2.5s tilts/slips are never erased.
     const torsoVel = this._prevTorsoMidX !== null ? Math.abs(torsoMidX - this._prevTorsoMidX) / dt : 0.0;
     this._prevTorsoMidX = torsoMidX;
-    if (torsoVel < 0.045) {
+    if (torsoVel < 0.035) {
       this._stillTimer += dt;
     } else {
       this._stillTimer = 0.0;
     }
 
-    // Floor sw at 0.18 (or torsoHeight * 0.72) so sitting angled to the webcam
-    // doesn't foreshorten shoulder width and amplify small posture shifts.
-    const sw = Math.max(0.18, this._baselineShoulderWidth, this._baselineTorsoHeight * 0.72);
-    const crouchThresh = Math.max(0.055, sw * 0.36 * (this._seatMode ? 0.72 : 1.0));
+    const sw = Math.max(0.14, this._baselineShoulderWidth);
+    const crouchThresh = Math.max(0.05, sw * 0.36 * (this._seatMode ? 0.70 : 1.0));
     this._isCrouching = (nose[1] - this._baselineNoseY) > crouchThresh;
 
-    const normLean = (torsoMidX - this._baselineTorsoX) / sw;
-    const deadzone = this._seatMode ? 0.34 : 0.36;
+    // Combine torso shift + head tilt (nose relative to torso) so tilting your
+    // upper body/head in Seat Mode feels immediate and responsive.
+    const headTilt = (nose[0] - torsoMidX) * (this._seatMode ? 0.65 : 0.35);
+    const normLean = ((torsoMidX - this._baselineTorsoX) + headTilt) / sw;
+    const deadzone = this._seatMode ? 0.22 : 0.28;
     let targetLean = 0.0;
     if (Math.abs(normLean) <= deadzone) {
       targetLean = 0.0;
       if (Math.abs(normLean) < deadzone * 0.5) {
-        this._baselineTorsoX = 0.992 * this._baselineTorsoX + 0.008 * torsoMidX;
+        this._baselineTorsoX = 0.995 * this._baselineTorsoX + 0.005 * torsoMidX;
       }
-    } else if (this._stillTimer >= 0.75) {
-      // User is sitting/standing still — adapt baseline to their settled posture
-      const k = 1.0 - Math.exp(-4.0 * dt);
+    } else if (this._stillTimer >= 4.0) {
+      // Only adapt baseline if user moved to a new chair/standing spot and stayed still 4s+
+      const k = 1.0 - Math.exp(-3.0 * dt);
       this._baselineTorsoX += (torsoMidX - this._baselineTorsoX) * k;
       targetLean = 0.0;
     } else {
       const sign = normLean > 0 ? 1 : -1;
       const excess = Math.abs(normLean) - deadzone;
-      const range = this._seatMode ? 0.55 : 0.65;
+      const range = this._seatMode ? 0.42 : 0.55;
       targetLean = sign * Math.min(1.0, excess / range);
     }
     if (targetLean === 0.0) {
