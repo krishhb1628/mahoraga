@@ -137,6 +137,7 @@ export class MahoragaArena3DGame {
     this.bx = 0; this.by = 0; this.bz = 170;
     this.bVx = 0; this.bVz = 0; this.bYaw = Math.PI;
     this.playerLeanX = 0;
+    this._prevSnapshotLeanX = 0;
     this.dodgeCooldown = 0;
     this.autoDashCooldown = 0;
 
@@ -660,9 +661,10 @@ export class MahoragaArena3DGame {
         this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
       }
       this.playerLeanX = snapshot.leanX;
+      this._prevSnapshotLeanX = snapshot.leanX;
       isGuarding = snapshot.isGuarding; isCrouching = snapshot.isCrouching;
 
-      if (Math.abs(snapshot.leanX) >= 0.72 && this.autoDashCooldown <= 0.0 && this.dashTimer <= 0.0 && this.hasEnergyPowers && this.playerEnergy >= config.DASH_COST) {
+      if (Math.abs(snapshot.leanX) >= 0.78 && Math.abs(this._prevSnapshotLeanX) < 0.78 && this.autoDashCooldown <= 0.0 && this.dashTimer <= 0.0 && this.hasEnergyPowers && this.playerEnergy >= config.DASH_COST) {
         const sd = snapshot.leanX > 0 ? 1 : -1;
         this.playerEnergy -= config.DASH_COST;
         this.playerStamina = Math.max(0.0, this.playerStamina - config.STAMINA_DASH_COST);
