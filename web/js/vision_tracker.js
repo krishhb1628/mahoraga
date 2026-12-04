@@ -37,8 +37,17 @@ export class VisionTracker {
     this._smoothed = {};
     this._baselineNoseY = null;
     this._baselineTorsoX = null;
+    this._baselineShoulderWidth = 0.22;
+    this._baselineTorsoHeight = 0.28;
     this._armSpan = 0.25;
     this._seatMode = false;
+
+    this._bodyMarked = false;
+    this._calibCollecting = false;
+    this._calibSamples = [];
+    this._calibTargetSamples = 32;
+    this._calibLastTorso = null;
+    this._calibStable = false;
 
     this._leftAngleHist = [];
     this._rightAngleHist = [];
@@ -70,14 +79,67 @@ export class VisionTracker {
     this._seatMode = !!enabled;
   }
 
+  beginBodyMark() {
+    this._calibCollecting = true;
+    this._calibSamples.length = 0;
+    this._calibLastTorso = null;
+    this._calibStable = false;
+    this._leanX = 0.0;
+    this._isCrouching = false;
+  }
+
+  getBodyMarkProgress() {
+    const count = this._calibSamples.length;
+    return {
+      active: this._calibCollecting,
+      sampleCount: count,
+      targetSamples: this._calibTargetSamples,
+      progress: Math.min(1.0, count / this._calibTargetSamples),
+      poseDetected: this.poseDetected,
+      stable: this._calibStable,
+      shoulderWidth: this._baselineShoulderWidth,
+    };
+  }
+
+  finalizeBodyMark() {
+    this._calibCollecting = false;
+    const median = (arr) => {
+      if (!arr.length) return null;
+      const s = arr.slice().sort((a, b) => a - b);
+      const mid = Math.floor(s.length / 2);
+      return s.length % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
+    };
+    if (this._calibSamples.length >= 3) {
+      this._baselineNoseY = median(this._calibSamples.map((s) => s.noseY));
+      this._baselineTorsoX = median(this._calibSamples.map((s) => s.torsoX));
+      this._baselineShoulderWidth = Math.max(0.10, median(this._calibSamples.map((s) => s.shoulderW)));
+      const th = median(this._calibSamples.map((s) => s.torsoH));
+      if (th != null && th > 0.08) this._baselineTorsoHeight = th;
+      const as = median(this._calibSamples.map((s) => s.armSpan));
+      if (as != null && as > 0.10) this._armSpan = as;
+      this._bodyMarked = true;
+    } else {
+      this.calibrate();
+    }
+    this._calibSamples.length = 0;
+    this._isCrouching = false;
+    this._leanX = 0.0;
+    this._leftWristHist.length = 0;
+    this._rightWristHist.length = 0;
+  }
+
   calibrate() {
     if (this._smoothed.nose) this._baselineNoseY = this._smoothed.nose[1];
     else this._baselineNoseY = null;
     if (this._smoothed.left_shoulder && this._smoothed.right_shoulder) {
       this._baselineTorsoX = 0.5 * (this._smoothed.left_shoulder[0] + this._smoothed.right_shoulder[0]);
+      const sw = Math.abs(this._smoothed.left_shoulder[0] - this._smoothed.right_shoulder[0]);
+      if (sw > 0.08) this._baselineShoulderWidth = sw;
     } else {
       this._baselineTorsoX = null;
     }
+    this._bodyMarked = true;
+    this._calibCollecting = false;
     this._isCrouching = false;
     this._leanX = 0.0;
     this._leftWristHist.length = 0;
@@ -88,14 +150,19 @@ export class VisionTracker {
     return {
       baseline_nose_y: this._baselineNoseY,
       baseline_torso_x: this._baselineTorsoX,
+      shoulder_width: this._baselineShoulderWidth,
+      torso_height: this._baselineTorsoHeight,
       arm_span: this._armSpan,
     };
   }
 
-  setBaseline(noseY, torsoX, armSpan = null) {
+  setBaseline(noseY, torsoX, armSpan = null, shoulderWidth = null, torsoHeight = null) {
     if (noseY != null) this._baselineNoseY = Number(noseY);
     if (torsoX != null) this._baselineTorsoX = Number(torsoX);
     if (armSpan != null && armSpan > 0.1) this._armSpan = Number(armSpan);
+    if (shoulderWidth != null && shoulderWidth > 0.08) this._baselineShoulderWidth = Number(shoulderWidth);
+    if (torsoHeight != null && torsoHeight > 0.08) this._baselineTorsoHeight = Number(torsoHeight);
+    if (noseY != null && torsoX != null) this._bodyMarked = true;
   }
 
   popMoves() {
@@ -120,6 +187,8 @@ export class VisionTracker {
       purpleHoldProgress: Math.min(1.0, this._purpleHoldTimer / config.GESTURE_HOLD_TIME),
       domainHoldProgress: Math.min(1.0, this._domainHoldTimer / config.GESTURE_HOLD_TIME),
       bothHandsRaised: this._bothHandsRaised,
+      baselineShoulderWidth: this._baselineShoulderWidth,
+      bodyMarked: this._bodyMarked,
     };
   }
 
@@ -202,10 +271,22 @@ export class VisionTracker {
     ctx.drawImage(this.videoEl, 0, 0, w, h);
     ctx.restore();
 
+    if (this._calibCollecting) {
+      // Alignment guide during body calibration
+      ctx.strokeStyle = "rgba(255, 190, 48, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5, 8);
+      ctx.lineTo(w * 0.5, h - 8);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     if (res.landmarks && res.landmarks.length > 0) {
       const lms = res.landmarks[0];
       const conns = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24]];
-      ctx.strokeStyle = "#00e5ff";
+      ctx.strokeStyle = this._calibCollecting ? "#ffbe30" : "#00e5ff";
       ctx.lineWidth = 2;
       for (const [a, b] of conns) {
         if (lms[a] && lms[b]) {
@@ -213,6 +294,16 @@ export class VisionTracker {
           ctx.moveTo((1 - lms[a].x) * w, lms[a].y * h);
           ctx.lineTo((1 - lms[b].x) * w, lms[b].y * h);
           ctx.stroke();
+        }
+      }
+      // Draw joint markers so player sees their body being tracked & marked
+      ctx.fillStyle = this._calibCollecting ? "#32eb82" : "#ffe664";
+      for (const idx of Object.values(LANDMARK_IDX)) {
+        const pt = lms[idx];
+        if (pt && (pt.visibility == null || pt.visibility >= 0.35)) {
+          ctx.beginPath();
+          ctx.arc((1 - pt.x) * w, pt.y * h, 3, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
     }
@@ -223,6 +314,8 @@ export class VisionTracker {
     for (const [name, idx] of Object.entries(LANDMARK_IDX)) {
       const pt = lm[idx];
       if (!pt) continue;
+      // Ignore low-confidence occluded jumps once we have an initial position
+      if (pt.visibility != null && pt.visibility < 0.35 && this._smoothed[name]) continue;
       // Mirror X for natural shadowboxing
       const mx = 1.0 - pt.x;
       const my = pt.y;
@@ -238,7 +331,10 @@ export class VisionTracker {
 
     const req = ["nose", "left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist"];
     this.poseDetected = req.every((k) => k in this._smoothed);
-    if (!this.poseDetected) return;
+    if (!this.poseDetected) {
+      this._calibStable = false;
+      return;
+    }
 
     const dt = Math.max(1e-3, now - this._prevTime);
     this._prevTime = now;
@@ -251,21 +347,60 @@ export class VisionTracker {
 
     const torsoMidX = 0.5 * (lSh[0] + rSh[0]);
     const shoulderY = 0.5 * (lSh[1] + rSh[1]);
+    const shoulderW = Math.max(0.08, Math.abs(lSh[0] - rSh[0]));
+    const curSpan = Math.max(dist2d(lSh, lWr), dist2d(rSh, rWr));
+    const hipY = (sm.left_hip && sm.right_hip) ? 0.5 * (sm.left_hip[1] + sm.right_hip[1]) : (shoulderY + 0.28);
+    const torsoH = Math.max(0.10, hipY - shoulderY);
+
+    // Body-Mark Calibration sample collection (wait for steady neutral stance)
+    if (this._calibCollecting) {
+      const prev = this._calibLastTorso;
+      const delta = prev ? Math.hypot(torsoMidX - prev[0], nose[1] - prev[1]) : 0.0;
+      this._calibLastTorso = [torsoMidX, nose[1]];
+      if (delta < 0.018) {
+        this._calibStable = true;
+        this._calibSamples.push({
+          noseY: nose[1],
+          torsoX: torsoMidX,
+          shoulderW,
+          torsoH,
+          armSpan: curSpan,
+        });
+      } else {
+        this._calibStable = false;
+      }
+      this._leanX = 0.0;
+      this._isCrouching = false;
+      return;
+    }
 
     if (this._baselineNoseY === null) this._baselineNoseY = nose[1];
     if (this._baselineTorsoX === null) this._baselineTorsoX = torsoMidX;
 
-    const crouchThresh = config.CROUCH_DROP_THRESHOLD * (this._seatMode ? 0.60 : 1.0);
+    const sw = Math.max(0.10, this._baselineShoulderWidth);
+    const crouchThresh = Math.max(0.055, sw * 0.38 * (this._seatMode ? 0.65 : 1.0));
     this._isCrouching = (nose[1] - this._baselineNoseY) > crouchThresh;
 
-    const deadzone = config.LEAN_DEADZONE * (this._seatMode ? 0.75 : 1.0);
-    const leanGain = this._seatMode ? 5.2 : 4.0;
-    const rawLean = torsoMidX - this._baselineTorsoX;
-    if (Math.abs(rawLean) < deadzone) {
-      this._leanX = 0.0;
-      this._baselineTorsoX = 0.995 * this._baselineTorsoX + 0.005 * torsoMidX;
+    // Normalize lateral shift by person's calibrated shoulder width & subtract deadzone
+    // so standing/sitting still with minor jitter NEVER drifts the character sideways.
+    const normLean = (torsoMidX - this._baselineTorsoX) / sw;
+    const deadzone = this._seatMode ? 0.26 : 0.34;
+    let targetLean = 0.0;
+    if (Math.abs(normLean) <= deadzone) {
+      targetLean = 0.0;
+      if (Math.abs(normLean) < deadzone * 0.45) {
+        this._baselineTorsoX = 0.996 * this._baselineTorsoX + 0.004 * torsoMidX;
+      }
     } else {
-      this._leanX = Math.max(-1.0, Math.min(1.0, rawLean * leanGain));
+      const sign = normLean > 0 ? 1 : -1;
+      const excess = Math.abs(normLean) - deadzone;
+      const range = this._seatMode ? 0.55 : 0.65;
+      targetLean = sign * Math.min(1.0, excess / range);
+    }
+    if (targetLean === 0.0) {
+      this._leanX = Math.abs(this._leanX) < 0.06 ? 0.0 : this._leanX * 0.55;
+    } else {
+      this._leanX = this._leanX * 0.55 + targetLean * 0.45;
     }
 
     this._isGuarding = dist2d(lWr, nose) < config.GUARD_NOSE_DIST && dist2d(rWr, nose) < config.GUARD_NOSE_DIST;
@@ -284,7 +419,6 @@ export class VisionTracker {
     if (this._leftWristHist.length > 15) this._leftWristHist.shift();
     if (this._rightWristHist.length > 15) this._rightWristHist.shift();
 
-    const curSpan = Math.max(dist2d(lSh, lWr), dist2d(rSh, rWr));
     if (curSpan > 0.1) this._armSpan = 0.92 * this._armSpan + 0.08 * curSpan;
 
     // Hollow Purple hold (0.8s)

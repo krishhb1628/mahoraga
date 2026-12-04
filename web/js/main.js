@@ -4,7 +4,7 @@ import { CinematicCamera, DrawQueue3D, ParticleSystem, rgba } from "./renderer_3
 import { SoundSynth } from "./sound_synth.js";
 import { VisionTracker } from "./vision_tracker.js";
 
-const CALIB_KEY = "calib_profile_v1";
+const CALIB_KEY = "calib_profile_v2";
 const LEADERBOARD_KEY = "mahoraga_leaderboard_v1";
 
 const MODES = ["BOSS FIGHT", "TRAINING SANDBOX", "TARGET RANGE", "OVERDRIVE POWER", "ENDLESS SURVIVAL"];
@@ -75,7 +75,7 @@ export class MahoragaArena3DGame {
       if (!raw) return false;
       const d = JSON.parse(raw);
       if (d.calibrated) {
-        this.tracker.setBaseline(d.baseline_nose_y, d.baseline_torso_x, d.arm_span);
+        this.tracker.setBaseline(d.baseline_nose_y, d.baseline_torso_x, d.arm_span, d.shoulder_width, d.torso_height);
         return true;
       }
     } catch {}
@@ -185,8 +185,10 @@ export class MahoragaArena3DGame {
     this._bossRecoil = 0;
 
     this.calibrating = this.sandboxMode === "BOSS FIGHT" && !keepProgression && !this.profileCalibrated;
+    this.calibPhase = "MARK_BODY";
     this.calibrationTimer = config.CALIBRATION_DURATION;
     this.calibDone = { JAB: false, HOOK: false, UPPER: false, GUARD: false };
+    if (this.calibrating) this.tracker.beginBodyMark();
     this.drillIdx = 0;
     this.drillStep = 0;
     this.drillsCompleted = 0;
@@ -300,18 +302,29 @@ export class MahoragaArena3DGame {
     if (code === "KeyZ") { this._toggleSeatMode(); return; }
     if (code === "KeyH") { this.showAiOverlay = !this.showAiOverlay; return; }
     if (code === "Space" && this.calibrating) {
-      this.calibrating = false;
-      this.tracker.calibrate();
-      this._saveCalibProfile();
-      this.adaptBannerText = "CALIBRATION COMPLETE — FIGHT!";
-      this.adaptBannerTimer = 2.0;
+      if (this.calibPhase === "MARK_BODY") {
+        this.tracker.finalizeBodyMark();
+        this._saveCalibProfile();
+        this.calibPhase = "WARMUP";
+        this.calibrationTimer = config.CALIBRATION_DURATION;
+        this.sound.play("mimic_chime");
+        this.adaptBannerText = "BODY MARKED! THROW MOVES OR PRESS [SPACE]";
+        this.adaptBannerTimer = 2.0;
+      } else {
+        this.calibrating = false;
+        this._saveCalibProfile();
+        this.adaptBannerText = "CALIBRATION COMPLETE — FIGHT!";
+        this.adaptBannerTimer = 2.0;
+      }
       return;
     }
     if (code === "KeyP") {
       this.calibrating = true;
+      this.calibPhase = "MARK_BODY";
       this.calibrationTimer = config.CALIBRATION_DURATION;
       this.calibDone = { JAB: false, HOOK: false, UPPER: false, GUARD: false };
-      this.adaptBannerText = "RECALIBRATING POSE...";
+      this.tracker.beginBodyMark();
+      this.adaptBannerText = "RECALIBRATING BODY & POSE...";
       this.adaptBannerTimer = 2.0;
       return;
     }
@@ -410,6 +423,31 @@ export class MahoragaArena3DGame {
 
   _updateCalibration(dt, snapshot) {
     this.elapsed += dt;
+    this.camera.target = [0, 95, 0];
+    this._updateVisualsOnly(dt);
+
+    if (this.calibPhase === "MARK_BODY") {
+      if (!snapshot.cameraAvailable && !snapshot.cameraInitializing) {
+        this.calibrating = false;
+        this.keyboardMode = true;
+        this.adaptBannerText = "NO WEBCAM — KEYBOARD MODE ACTIVE";
+        this.adaptBannerTimer = 2.2;
+        return;
+      }
+      const prog = this.tracker.getBodyMarkProgress();
+      if (prog.progress >= 1.0) {
+        this.tracker.finalizeBodyMark();
+        this._saveCalibProfile();
+        this.calibPhase = "WARMUP";
+        this.calibrationTimer = config.CALIBRATION_DURATION;
+        this.tracker.popMoves();
+        this.sound.play("mimic_chime");
+        this.adaptBannerText = "BODY MARKED! QUICK MOVE CHECK (OR [SPACE])";
+        this.adaptBannerTimer = 2.2;
+      }
+      return;
+    }
+
     this.calibrationTimer -= dt;
     if (snapshot.isGuarding || (this.keyboardMode && this.keys.has("KeyF"))) this.calibDone.GUARD = true;
     for (const tok of this.tracker.popMoves()) {
@@ -417,11 +455,8 @@ export class MahoragaArena3DGame {
       else if (tok === "H_L" || tok === "H_R") this.calibDone.HOOK = true;
       else if (tok === "U") this.calibDone.UPPER = true;
     }
-    this.camera.target = [0, 95, 0];
-    this._updateVisualsOnly(dt);
     if (Object.values(this.calibDone).every(Boolean) || this.calibrationTimer <= 0.0) {
       this.calibrating = false;
-      this.tracker.calibrate();
       this._saveCalibProfile();
       this.sound.play("wheel_spin");
       this.adaptBannerText = "DOJO CALIBRATION COMPLETE — MAHORAGA AWAKENS!";
@@ -618,8 +653,12 @@ export class MahoragaArena3DGame {
       this.tracker.popMoves();
     } else {
       const rx = Math.cos(this.pYaw), rz = -Math.sin(this.pYaw);
-      this.px += rx * snapshot.leanX * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
-      this.pz += rz * snapshot.leanX * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
+      // Only strafe world position on an intentional slip/lean (prevents idle drift)
+      if (Math.abs(snapshot.leanX) >= 0.30) {
+        const effLean = (Math.abs(snapshot.leanX) - 0.30) / 0.70 * Math.sign(snapshot.leanX);
+        this.px += rx * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
+        this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
+      }
       this.playerLeanX = snapshot.leanX;
       isGuarding = snapshot.isGuarding; isCrouching = snapshot.isCrouching;
 
@@ -1376,7 +1415,7 @@ export class MahoragaArena3DGame {
     this.dq.flush(this.ctx);
     this.particleSys.render(this.ctx, this.camera);
     this._drawHud(snapshot);
-    if (this.calibrating) this._drawCalibrationOverlay();
+    if (this.calibrating) this._drawCalibrationOverlay(snapshot);
     if (this.matchOver !== null) this._drawMatchOverOverlay();
   }
 
@@ -1394,8 +1433,9 @@ export class MahoragaArena3DGame {
         ax = 0.5 * (lms.left_hip[0] + lms.right_hip[0]);
         ay = 0.5 * (lms.left_hip[1] + lms.right_hip[1]);
       }
+      const personScale = Math.max(160, Math.min(340, 44.0 / Math.max(0.10, snapshot.baselineShoulderWidth || 0.22)));
       for (const [k, [nx, ny]] of Object.entries(lms)) {
-        joints[k] = this._localToWorld(this.px, this.py, this.pz, this.pYaw, (nx - ax) * 260, baseY - (ny - ay) * 260, k.includes("wrist") ? 14 : 0);
+        joints[k] = this._localToWorld(this.px, this.py, this.pz, this.pYaw, (nx - ax) * personScale, baseY - (ny - ay) * personScale, k.includes("wrist") ? 14 : 0);
       }
       if (this.seatMode) {
         joints.left_hip = this._localToWorld(this.px, this.py, this.pz, this.pYaw, -18, 88, 0);
@@ -1842,8 +1882,66 @@ export class MahoragaArena3DGame {
     ctx.fillText("[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [G]Cleave  [Shift]Dash  [P]Recalib  [H]AI  [M]Mode", config.WIDTH / 2, config.HEIGHT - 14);
   }
 
-  _drawCalibrationOverlay() {
+  _drawCalibrationOverlay(snapshot) {
     const ctx = this.ctx;
+    if (this.calibPhase === "MARK_BODY") {
+      const w = 520, h = 380, x = config.WIDTH / 2 - w / 2, y = config.HEIGHT / 2 - h / 2;
+      ctx.fillStyle = "rgba(8, 12, 22, 0.90)";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = config.GOLD_BRIGHT;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, w, h);
+
+      ctx.textAlign = "center";
+      ctx.font = "bold 17px Consolas";
+      ctx.fillStyle = config.GOLD_BRIGHT;
+      ctx.fillText("STEP 1/2: MARK YOUR BODY & CAMERA", x + w / 2, y + 30);
+
+      ctx.font = "12px Consolas";
+      ctx.fillStyle = config.WHITE;
+      ctx.fillText("Stand or sit in your neutral guard stance & hold still", x + w / 2, y + 52);
+
+      // Large live webcam preview inside calibration modal
+      const pw = 352, ph = 198;
+      const px = x + (w - pw) / 2, py = y + 66;
+      ctx.fillStyle = "#060912";
+      ctx.fillRect(px, py, pw, ph);
+      if (snapshot && snapshot.miniCanvas) {
+        ctx.drawImage(snapshot.miniCanvas, px, py, pw, ph);
+      } else {
+        ctx.fillStyle = config.GRAY;
+        ctx.fillText(snapshot ? snapshot.statusMessage : "Starting webcam...", x + w / 2, py + ph / 2);
+      }
+      const prog = this.tracker.getBodyMarkProgress();
+      ctx.strokeStyle = prog.poseDetected ? (prog.stable ? "#32eb82" : config.GOLD) : config.CRIMSON;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px, py, pw, ph);
+
+      // Progress bar
+      const bw = 352, bh = 16, bx = px, by = py + ph + 16;
+      ctx.fillStyle = "#161c2e";
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = prog.stable ? "#32eb82" : config.GOLD;
+      ctx.fillRect(bx, by, bw * prog.progress, bh);
+      ctx.strokeStyle = config.CYAN_DIM;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      ctx.font = "bold 12px Consolas";
+      ctx.fillStyle = prog.poseDetected ? (prog.stable ? "#32eb82" : config.GOLD_BRIGHT) : config.CRIMSON;
+      const statusTxt = !prog.poseDetected
+        ? "NO BODY DETECTED — STEP INTO FRAME"
+        : (prog.stable
+          ? `MARKING BODY PROPORTIONS... ${Math.round(prog.progress * 100)}%`
+          : "HOLD STILL TO LOCK NEUTRAL POSE...");
+      ctx.fillText(statusTxt, x + w / 2, by + 36);
+
+      ctx.font = "12px Consolas";
+      ctx.fillStyle = config.CYAN_DIM;
+      ctx.fillText("[SPACE] Lock Body Now   |   [Z] Seat Mode   |   [TAB] Keyboard Mode", x + w / 2, y + h - 18);
+      return;
+    }
+
     const w = 440, h = 195, x = config.WIDTH / 2 - w / 2, y = config.HEIGHT - 265;
     ctx.fillStyle = "rgba(8, 12, 22, 0.85)";
     ctx.fillRect(x, y, w, h);
@@ -1854,10 +1952,10 @@ export class MahoragaArena3DGame {
     ctx.textAlign = "center";
     ctx.font = "bold 16px Consolas";
     ctx.fillStyle = config.CYAN;
-    ctx.fillText(`CALIBRATION WARM-UP (${Math.max(0, this.calibrationTimer).toFixed(1)}s)`, x + w / 2, y + 28);
+    ctx.fillText(`STEP 2/2: MOVE CHECK (${Math.max(0, this.calibrationTimer).toFixed(1)}s)`, x + w / 2, y + 28);
     ctx.font = "12px Consolas";
     ctx.fillStyle = config.GRAY;
-    ctx.fillText("Throw each move once (or press [SPACE] to skip)", x + w / 2, y + 54);
+    ctx.fillText("Throw each move once (or press [SPACE] to fight now)", x + w / 2, y + 54);
 
     let cx = x + 36;
     for (const mv of ["JAB", "HOOK", "UPPER", "GUARD"]) {
@@ -1871,7 +1969,7 @@ export class MahoragaArena3DGame {
       cx += 96;
     }
     ctx.fillStyle = config.CYAN_DIM;
-    ctx.fillText("Press [TAB] anytime for Keyboard Mode", x + w / 2, y + 166);
+    ctx.fillText("Press [P] anytime to re-mark body   |   [TAB] Keyboard Mode", x + w / 2, y + 166);
   }
 
   _drawMatchOverOverlay() {
