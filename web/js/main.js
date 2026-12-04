@@ -50,6 +50,7 @@ export class MahoragaArena3DGame {
     this._btnSeatRect = { x: config.WIDTH - 244, y: 94, w: 214, h: 24 };
     this._btnCleaveRect = { x: config.WIDTH - 244, y: 122, w: 214, h: 24 };
     this._btnDashRect = { x: config.WIDTH - 244, y: 150, w: 214, h: 24 };
+    this._btnBfRect = { x: config.WIDTH - 244, y: 178, w: 214, h: 24 };
     this._btnModeRect = { x: config.WIDTH / 2 - 150, y: 14, w: 300, h: 22 };
 
     this.keys = new Set();
@@ -262,6 +263,7 @@ export class MahoragaArena3DGame {
       if (this._inRect(pt, this._btnSeatRect)) this._toggleSeatMode();
       else if (this._inRect(pt, this._btnCleaveRect)) this._triggerCursedCleave();
       else if (this._inRect(pt, this._btnDashRect)) this._triggerShadowDash();
+      else if (this._inRect(pt, this._btnBfRect)) this._triggerBlackFlash();
       else if (this._inRect(pt, this._btnModeRect)) {
         this.modeIdx = (this.modeIdx + 1) % MODES.length;
         this.resetMatch();
@@ -1863,10 +1865,15 @@ export class MahoragaArena3DGame {
     // Visual Shortcut Pills
     const cleaveOk = this.hasEnergyPowers && this.playerEnergy >= config.CLEAVE_COST;
     const dashOk = this.hasEnergyPowers && this.playerEnergy >= config.DASH_COST;
+    const bfOk = this.hasBlackFlash && this.playerEnergy >= config.BLACK_FLASH_COST;
+    const bfLabel = !this.hasBlackFlash
+      ? `[B] BLACK FLASH (${this.totalHits}/${config.UNLOCK_BLACK_FLASH_HITS} HITS)`
+      : (bfOk ? "[B] BLACK FLASH (2-Hand / Click)" : "[B] BLACK FLASH (Need 40 EN)");
     const pills = [
       [this._btnSeatRect, `[Z] SEAT MODE: ${this.seatMode ? "ON" : "OFF"}`, this.seatMode ? "#32eb82" : config.CYAN_DIM],
       [this._btnCleaveRect, "[G] CLEAVE  (Slash / Click)", cleaveOk ? config.GOLD_BRIGHT : "#6e788a"],
       [this._btnDashRect, "[Shift] DASH (Lean / Click)", dashOk ? config.CYAN : "#6e788a"],
+      [this._btnBfRect, bfLabel, bfOk ? config.VIOLET : (this.hasBlackFlash ? config.GOLD : "#6e788a")],
     ];
     ctx.textAlign = "left";
     ctx.font = "bold 12px Consolas";

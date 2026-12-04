@@ -478,6 +478,23 @@ export class VisionTracker {
 
     // Cleave horizontal slash gesture
     if (now - this._lastSpecialTime >= 0.90) {
+      // Double-hand thrust -> Black Flash
+      if (lAngle >= 132.0 && rAngle >= 132.0 && this._leftWristHist.length >= 3 && this._rightWristHist.length >= 3) {
+        const [lt0, lx0, ly0] = this._leftWristHist[this._leftWristHist.length - 3];
+        const [lt1, lx1, ly1] = this._leftWristHist[this._leftWristHist.length - 1];
+        const [rt0, rx0, ry0] = this._rightWristHist[this._rightWristHist.length - 3];
+        const [rt1, rx1, ry1] = this._rightWristHist[this._rightWristHist.length - 1];
+        const lSpd = Math.hypot(lx1 - lx0, ly1 - ly0) / Math.max(1e-3, lt1 - lt0);
+        const rSpd = Math.hypot(rx1 - rx0, ry1 - ry0) / Math.max(1e-3, rt1 - rt0);
+        const lWasBent = this._leftAngleHist.some(([t, a]) => now - t <= 0.35 && a < 120.0);
+        const rWasBent = this._rightAngleHist.some(([t, a]) => now - t <= 0.35 && a < 120.0);
+        if (lWasBent && rWasBent && lSpd >= config.JAB_VEL_THRESHOLD * 0.85 * spanScale && rSpd >= config.JAB_VEL_THRESHOLD * 0.85 * spanScale) {
+          this._moveQueue.push("DOUBLE_THRUST");
+          this._lastSpecialTime = now;
+          return;
+        }
+      }
+
       for (const [ang, hist] of [[lAngle, this._leftWristHist], [rAngle, this._rightWristHist]]) {
         if (ang > 125.0 && hist.length >= 3) {
           const [t0, x0, y0] = hist[hist.length - 3];
