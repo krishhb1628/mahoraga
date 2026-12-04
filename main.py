@@ -1,8 +1,10 @@
-"""MAHORAGA: 3D Adaptive Shadowboxing Sandbox — 60 FPS Pygame 3D loop."""
+"""MAHORAGA: Adaptive Shadowboxing Arena — 60 FPS Pure-Pygame 3D Edition."""
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import random
 import sys
 import time
@@ -15,23 +17,13 @@ import pygame
 
 import config
 from mahoraga_ai import MahoragaAdapter
-from renderer_3d import Camera3D, DrawQueue3D, Vec3
+from renderer_3d import Camera3D, DrawQueue3D, ParticleSystem, Vec3
 from sound_synth import SoundSynth
 from vision_tracker import PoseSnapshot, VisionTracker
 
-
-@dataclass
-class Particle3D:
-    x: float
-    y: float
-    z: float
-    vx: float
-    vy: float
-    vz: float
-    color: Tuple[int, int, int]
-    radius: float
-    life: float
-    max_life: float
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CALIB_PROFILE_FILE = os.path.join(_BASE_DIR, "calib_profile.json")
+LEADERBOARD_FILE = os.path.join(_BASE_DIR, "leaderboard.json")
 
 
 @dataclass
@@ -95,9 +87,31 @@ class Ember3D:
 
 
 @dataclass
-class SandboxBag:
-    """Interactive 3D heavy bag / cyber target with spring-physics sway."""
+class ImpactBurst3D:
+    x: float
+    y: float
+    z: float
+    color: Tuple[int, int, int]
+    rays: int
+    radius: float
+    life: float
+    max_life: float
+    seed: int
 
+
+@dataclass
+class FloorScar3D:
+    x: float
+    z: float
+    radius: float
+    yaw: float
+    color: Tuple[int, int, int]
+    life: float
+    max_life: float
+
+
+@dataclass
+class SandboxBag:
     x: float
     z: float
     sway_x: float = 0.0
@@ -109,9 +123,15 @@ class SandboxBag:
 
 
 class MahoragaArena3DGame:
-    """Main 60 FPS 3D sandbox controller, renderer, and combat state machine."""
+    """Main 60 FPS pure-Pygame 3D sandbox controller and renderer."""
 
-    MODES = ("BOSS FIGHT", "TRAINING SANDBOX", "TARGET RANGE", "OVERDRIVE POWER")
+    MODES = ("BOSS FIGHT", "TRAINING SANDBOX", "TARGET RANGE", "OVERDRIVE POWER", "ENDLESS SURVIVAL")
+    DRILLS = (
+        ("JAB -> CROSS", ("L", "R")),
+        ("1-2-HOOK", ("L", "R", "H_L")),
+        ("HOOK -> HOOK -> UPPER", ("H_L", "H_R", "U")),
+        ("CROSS -> HOOK -> UPPER", ("R", "H_L", "U")),
+    )
     CAM_PRESETS = (
         ("3RD PERSON", 0.35, 0.28, 560.0),
         ("SIDE ARENA", 1.57, 0.22, 680.0),
@@ -124,35 +144,101 @@ class MahoragaArena3DGame:
         pygame.display.set_caption(config.TITLE)
         self.clock = pygame.time.Clock()
 
-        # Fonts
         self.font_xs = pygame.font.SysFont("consolas", 13)
         self.font_sm = pygame.font.SysFont("consolas", 16, bold=True)
         self.font_md = pygame.font.SysFont("consolas", 22, bold=True)
         self.font_lg = pygame.font.SysFont("consolas", 34, bold=True)
         self.font_xl = pygame.font.SysFont("consolas", 52, bold=True)
 
-        # 3D Renderer & Camera
         self.camera = Camera3D()
         self.dq = DrawQueue3D(self.camera)
         self.cam_preset_idx = 0
         self.auto_follow_cam = True
         self.dragging_mouse = False
 
-        # Subsystems
         self.sound = SoundSynth()
         self.tracker = VisionTracker(config.CAMERA_INDEX)
         self.tracker.start()
         self.adapter = MahoragaAdapter()
 
-        # Control & Sandbox state
         self.keyboard_mode = False
         self.auto_fallback_noticed = False
         self.mode_idx = 0
         self.boss_aggressive = True
+        self.show_ai_overlay = False
         self.level_idx = 0
         self.total_hits = 0
+        self.seat_mode = False
+        self._btn_seat_rect = pygame.Rect(config.WIDTH - 244, 94, 214, 24)
+        self._btn_cleave_rect = pygame.Rect(config.WIDTH - 244, 122, 214, 24)
+        self._btn_dash_rect = pygame.Rect(config.WIDTH - 244, 150, 214, 24)
+        self.profile_calibrated = self._load_calib_profile()
+        self.leaderboard = self._load_leaderboard()
 
         self.reset_match()
+
+    def _load_calib_profile(self) -> bool:
+        try:
+            if os.path.isfile(CALIB_PROFILE_FILE):
+                with open(CALIB_PROFILE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("calibrated", False):
+                    self.tracker.set_baseline(
+                        data.get("baseline_nose_y"),
+                        data.get("baseline_torso_x"),
+                        data.get("arm_span"),
+                    )
+                    return True
+        except (OSError, ValueError, TypeError):
+            pass
+        return False
+
+    def _save_calib_profile(self) -> None:
+        self.profile_calibrated = True
+        base = self.tracker.get_baseline()
+        try:
+            with open(CALIB_PROFILE_FILE, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "calibrated": True,
+                        "baseline_nose_y": base.get("baseline_nose_y"),
+                        "baseline_torso_x": base.get("baseline_torso_x"),
+                        "arm_span": base.get("arm_span"),
+                        "saved_at": time.time(),
+                    },
+                    f,
+                    indent=2,
+                )
+        except OSError:
+            pass
+
+    def _load_leaderboard(self) -> Dict[str, object]:
+        default = {"best_rank": "-", "fastest_ko": 999.9, "longest_combo": 0, "best_endless_wave": 0}
+        try:
+            if os.path.isfile(LEADERBOARD_FILE):
+                with open(LEADERBOARD_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                default.update(data)
+        except (OSError, ValueError, TypeError):
+            pass
+        return default
+
+    def _record_leaderboard(self, rank: str) -> None:
+        rank_order = {"S": 4, "A": 3, "B": 2, "C": 1, "D": 0, "-": -1}
+        cur_best = str(self.leaderboard.get("best_rank", "-"))
+        if rank_order.get(rank, 0) > rank_order.get(cur_best, -1):
+            self.leaderboard["best_rank"] = rank
+        if self.match_over == "VICTORY":
+            prev_fast = float(self.leaderboard.get("fastest_ko", 999.9))
+            self.leaderboard["fastest_ko"] = round(min(prev_fast, self.fight_time), 2)
+        self.leaderboard["longest_combo"] = max(int(self.leaderboard.get("longest_combo", 0)), self.max_combo_count)
+        if self.sandbox_mode == "ENDLESS SURVIVAL":
+            self.leaderboard["best_endless_wave"] = max(int(self.leaderboard.get("best_endless_wave", 0)), self.endless_wave)
+        try:
+            with open(LEADERBOARD_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.leaderboard, f, indent=2)
+        except OSError:
+            pass
 
     @property
     def sandbox_mode(self) -> str:
@@ -179,47 +265,52 @@ class MahoragaArena3DGame:
         return self.sandbox_mode == "OVERDRIVE POWER" or self.level_idx >= 4 or self.total_hits >= config.UNLOCK_PURPLE_HITS
 
     def reset_match(self, keep_progression: bool = False) -> None:
-        """Reset all 3D positions, combat, combo, particle, and AI states."""
         if not keep_progression:
             self.level_idx = 0
             self.total_hits = 0
-            self.adapter.reset(clear_memory=False)
-        else:
-            self.adapter.reset(clear_memory=False)
-
+        self.adapter.reset(clear_memory=False)
         cfg = self.level_cfg
         self.adapter.configure_level(cfg["max_res"], cfg["res_gain"])
 
         self.player_hp = config.PLAYER_MAX_HP
         self.player_energy = 50.0 if self.has_energy_powers else 0.0
+        self.player_stamina = config.STAMINA_MAX
         self.boss_hp = cfg["boss_hp"]
+        self.boss_enraged = False
+        self.endless_wave = 1
+        self.guard_start_time = -10.0
+        self.was_guarding = False
+        self.parry_counter_timer = 0.0
+        self._purple_charge_sound_played = False
 
-        # 3D world positions (Y is up, 0 = floor)
         self.px, self.py, self.pz = 0.0, 0.0, -170.0
+        self.p_vx = 0.0
         self.p_vy = 0.0
+        self.p_vz = 0.0
         self.p_yaw = 0.0
-
         self.bx, self.by, self.bz = 0.0, 0.0, 170.0
+        self.b_vx = 0.0
+        self.b_vz = 0.0
         self.b_yaw = math.pi
+        self.player_lean_x = 0.0
+        self.dodge_cooldown = 0.0
 
-        # Dash & Invulnerability
         self.dash_timer = 0.0
         self.dash_vx = 0.0
         self.dash_vz = 0.0
         self.dash_invuln_timer = 0.0
 
-        # Awakened Power Form & Domain Expansion
         self.awakened_mode = self.sandbox_mode == "OVERDRIVE POWER"
         self.domain_timer = 0.0
+        self.domain_dome_timer = 0.0
+        self.domain_motes_spawned = False
         self.domain_center: Tuple[float, float] = (0.0, 0.0)
         self.auto_dash_cooldown = 0.0
 
-        # Spawned 3D sandbox targets
         self.bags: List[SandboxBag] = []
         if self.sandbox_mode == "TARGET RANGE":
-            self._spawn_default_range_bags()
+            self.bags = [SandboxBag(-180.0, 140.0), SandboxBag(0.0, 220.0), SandboxBag(180.0, 140.0)]
 
-        # Keyboard & smooth strike animation state
         self.kb_crouching = False
         self.kb_guarding = False
         self.kb_active_move: Optional[str] = None
@@ -228,36 +319,73 @@ class MahoragaArena3DGame:
         self.webcam_punch_anim: Optional[str] = None
         self.webcam_punch_timer = 0.0
 
-        # Combo rolling buffer: deque of (timestamp, token)
         self.combo_buffer: Deque[Tuple[float, str]] = deque()
-        self.last_detected_move: str = "NONE"
-        self.active_combo_banner: str = ""
+        self.last_detected_move = "NONE"
+        self.active_combo_banner = ""
         self.active_combo_color: Tuple[int, int, int] = config.GOLD
-        self.active_combo_timer: float = 0.0
+        self.active_combo_timer = 0.0
 
-        # Boss state machine
         self.boss_state = "IDLE"
+        self.boss_attack_type = "BLUE"
+        self.boss_strike_arm = "RIGHT"
+        self.boss_move_token = "R"
+        self.boss_combo_queue: List[str] = []
+        self.boss_footwork_timer = 0.35
+        self.boss_strafe_dir = 1.0
+        self.player_punch_times: Deque[float] = deque(maxlen=10)
         self.boss_state_timer = 0.0
-        self.boss_attack_cooldown = config.BOSS_ATTACK_INTERVAL
+        self.boss_attack_cooldown = cfg["attack_interval"]
         self.boss_hit_resolved = False
+        self.world_slash_triggered = False
 
-        # Visual Wheel & Adaptation Banner
+        self._boss_l_el: Vec3 = (-60.0, 148.0, 16.0)
+        self._boss_l_wr: Vec3 = (-46.0, 128.0, 44.0)
+        self._boss_r_el: Vec3 = (60.0, 150.0, 18.0)
+        self._boss_r_wr: Vec3 = (48.0, 125.0, 48.0)
+        self._boss_recoil = 0.0
+
+        self.calibrating = self.sandbox_mode == "BOSS FIGHT" and not keep_progression and not self.profile_calibrated
+        self.calibration_timer = config.CALIBRATION_DURATION
+        self.calib_done = {"JAB": False, "HOOK": False, "UPPER": False, "GUARD": False}
+        self.drill_idx = 0
+        self.drill_step = 0
+        self.drills_completed = 0
+        self.floor_scars: List[FloorScar3D] = []
+
+        self.fight_time = 0.0
+        self.max_combo_count = 0
+        self.black_flashes_landed = 0
+        self.total_punches_thrown = 0
+        self.rematch_hold_timer = 0.0
+        self.wrist_trails: Dict[str, Deque[Vec3]] = {
+            "left_wrist": deque(maxlen=5),
+            "right_wrist": deque(maxlen=5),
+        }
+        self.invert_flash_timer = 0.0
+        self.damage_flash_timer = 0.0
+        self.lightning_center: Optional[Vec3] = None
+        self.lightning_color: Tuple[int, int, int] = (230, 40, 70)
+        self.lightning_core: Tuple[int, int, int] = (10, 10, 15)
+
         self.wheel_angle_deg = 0.0
         self.wheel_target_deg = 0.0
+        self.wheel_idle_deg = 0.0
         self.wheel_flash_timer = 0.0
         self.adapt_banner_text = ""
         self.adapt_banner_timer = 0.0
         self.arena_pulse_color: Tuple[int, int, int] = config.CYAN_DIM
         self.arena_pulse_timer = 0.0
 
-        # Juice & 3D FX
         self.hitstop_timer = 0.0
+        self.slowmo_timer = 0.0
         self.shake_intensity = 0.0
-        self.particles: List[Particle3D] = []
+        self.particle_sys = ParticleSystem()
+        self.cross_flares: List[Tuple[Vec3, Tuple[int, int, int], float, float]] = []
         self.floating_texts: List[FloatingText3D] = []
         self.shockwaves: List[Shockwave3D] = []
         self.projectiles: List[SlashProjectile3D] = []
         self.afterimages: List[Afterimage3D] = []
+        self.impact_bursts: List[ImpactBurst3D] = []
         self.embers: List[Ember3D] = [
             Ember3D(
                 x=random.uniform(-760.0, 760.0),
@@ -273,15 +401,7 @@ class MahoragaArena3DGame:
         self.elapsed = 0.0
         self.match_over: Optional[str] = None
 
-    def _spawn_default_range_bags(self) -> None:
-        self.bags = [
-            SandboxBag(-180.0, 140.0),
-            SandboxBag(0.0, 220.0),
-            SandboxBag(180.0, 140.0),
-        ]
-
     def run(self) -> None:
-        """Run the 60 FPS 3D game loop until quit."""
         running = True
         while running:
             raw_dt = self.clock.tick(config.FPS) / 1000.0
@@ -293,7 +413,14 @@ class MahoragaArena3DGame:
                 elif event.type == pygame.KEYDOWN:
                     running = self._handle_keydown(event.key)
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    self.dragging_mouse = True
+                    if self._btn_seat_rect.collidepoint(event.pos):
+                        self._toggle_seat_mode()
+                    elif self._btn_cleave_rect.collidepoint(event.pos):
+                        self._trigger_cursed_cleave()
+                    elif self._btn_dash_rect.collidepoint(event.pos):
+                        self._trigger_shadow_dash()
+                    else:
+                        self.dragging_mouse = True
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                     self.dragging_mouse = False
                 elif event.type == pygame.MOUSEMOTION and self.dragging_mouse:
@@ -305,11 +432,7 @@ class MahoragaArena3DGame:
 
             snapshot = self.tracker.get_snapshot()
 
-            if (
-                not snapshot.camera_initializing
-                and not snapshot.camera_available
-                and not self.keyboard_mode
-            ):
+            if not snapshot.camera_initializing and not snapshot.camera_available and not self.keyboard_mode:
                 self.keyboard_mode = True
                 if not self.auto_fallback_noticed:
                     self.auto_fallback_noticed = True
@@ -318,10 +441,25 @@ class MahoragaArena3DGame:
 
             if self.hitstop_timer > 0.0:
                 self.hitstop_timer = max(0.0, self.hitstop_timer - dt)
+                self.camera.update_cinematics(dt)
             elif self.match_over is None:
-                self._update(dt, snapshot)
+                if self.calibrating:
+                    self._update_calibration(dt, snapshot)
+                else:
+                    sim_dt = dt
+                    if self.slowmo_timer > 0.0:
+                        self.slowmo_timer = max(0.0, self.slowmo_timer - dt)
+                        sim_dt = dt * 0.25
+                    self._update(sim_dt, snapshot, cam_dt=dt)
             else:
                 self._update_visuals_only(dt)
+                self.tracker.pop_moves()
+                if snapshot.both_hands_raised:
+                    self.rematch_hold_timer += dt
+                    if self.rematch_hold_timer >= 1.5:
+                        self.reset_match()
+                else:
+                    self.rematch_hold_timer = max(0.0, self.rematch_hold_timer - dt * 2.0)
 
             self._render(snapshot)
 
@@ -334,8 +472,27 @@ class MahoragaArena3DGame:
             return False
         if key == pygame.K_TAB:
             self.keyboard_mode = not self.keyboard_mode
-            mode_name = "KEYBOARD MODE" if self.keyboard_mode else "WEBCAM MODE"
-            self.adapt_banner_text = f"SWITCHED TO {mode_name}"
+            self.adapt_banner_text = f"SWITCHED TO {'KEYBOARD' if self.keyboard_mode else 'WEBCAM'} MODE"
+            self.adapt_banner_timer = 2.0
+            return True
+        if key == pygame.K_h:
+            self.show_ai_overlay = not self.show_ai_overlay
+            return True
+        if key == pygame.K_z:
+            self._toggle_seat_mode()
+            return True
+        if key == pygame.K_SPACE and self.calibrating:
+            self.calibrating = False
+            self.tracker.calibrate()
+            self._save_calib_profile()
+            self.adapt_banner_text = "CALIBRATION COMPLETE — FIGHT!"
+            self.adapt_banner_timer = 2.0
+            return True
+        if key == pygame.K_p:
+            self.calibrating = True
+            self.calibration_timer = config.CALIBRATION_DURATION
+            self.calib_done = {"JAB": False, "HOOK": False, "UPPER": False, "GUARD": False}
+            self.adapt_banner_text = "RECALIBRATING POSE..."
             self.adapt_banner_timer = 2.0
             return True
         if key == pygame.K_r:
@@ -346,8 +503,6 @@ class MahoragaArena3DGame:
                 self.adapt_banner_text = "POSE BASELINE CALIBRATED"
                 self.adapt_banner_timer = 1.8
             return True
-
-        # Sandbox & Camera hotkeys
         if key == pygame.K_m:
             self.mode_idx = (self.mode_idx + 1) % len(self.MODES)
             self.reset_match()
@@ -361,16 +516,12 @@ class MahoragaArena3DGame:
             self.camera.yaw = yaw
             self.camera.pitch = pitch
             self.camera.distance = dist
-            tag = " (AUTO-FOLLOW)" if self.auto_follow_cam else ""
-            self.adapt_banner_text = f"CAMERA: {name}{tag}"
+            self.adapt_banner_text = f"CAMERA: {name}"
             self.adapt_banner_timer = 1.6
             return True
         if key == pygame.K_1:
-            fx = math.sin(self.p_yaw)
-            fz = math.cos(self.p_yaw)
-            bx = max(-580.0, min(580.0, self.px + fx * 150.0))
-            bz = max(-580.0, min(580.0, self.pz + fz * 150.0))
-            self.bags.append(SandboxBag(bx, bz))
+            fx, fz = math.sin(self.p_yaw), math.cos(self.p_yaw)
+            self.bags.append(SandboxBag(max(-580.0, min(580.0, self.px + fx * 150.0)), max(-580.0, min(580.0, self.pz + fz * 150.0))))
             self.adapt_banner_text = f"SPAWNED 3D HEAVY BAG ({len(self.bags)})"
             self.adapt_banner_timer = 1.5
             return True
@@ -382,8 +533,7 @@ class MahoragaArena3DGame:
             return True
         if key == pygame.K_3:
             self.boss_aggressive = not self.boss_aggressive
-            state = "ACTIVE" if self.boss_aggressive else "PASSIVE DUMMY"
-            self.adapt_banner_text = f"MAHORAGA AI: {state}"
+            self.adapt_banner_text = f"MAHORAGA AI: {'ACTIVE' if self.boss_aggressive else 'PASSIVE DUMMY'}"
             self.adapt_banner_timer = 1.8
             return True
         if key == pygame.K_4:
@@ -395,20 +545,14 @@ class MahoragaArena3DGame:
         if self.match_over is not None:
             return True
 
-        # Special Moves & Awakened Powers (gated by hit-counter / level progression)
         if key == pygame.K_x:
             if not self.has_domain:
                 self.adapt_banner_text = f"AWAKENED LOCKED ({self.total_hits}/{config.UNLOCK_DOMAIN_HITS} HITS)"
                 self.adapt_banner_timer = 1.6
                 return True
             self.awakened_mode = not self.awakened_mode
-            state = "AWAKENED POWER FORM" if self.awakened_mode else "BASE FORM"
-            self.adapt_banner_text = f"POWER MODE: {state}"
+            self.adapt_banner_text = f"POWER MODE: {'AWAKENED' if self.awakened_mode else 'BASE'}"
             self.adapt_banner_timer = 2.0
-            if self.awakened_mode:
-                self.sound.play("wheel_spin")
-                self.shockwaves.append(Shockwave3D(self.px, 4.0, self.pz, 220.0, config.VIOLET, 0.45, 0.45))
-                self._spawn_burst_3d(self.px, 120.0 + self.py, self.pz, config.VIOLET, 24)
             return True
         if key == pygame.K_t:
             self._trigger_domain_expansion()
@@ -430,176 +574,135 @@ class MahoragaArena3DGame:
             if key == pygame.K_SPACE and self.py <= 0.01:
                 self.p_vy = config.PLAYER_JUMP_VELOCITY
                 return True
-            kb_map = {
-                pygame.K_j: "L",
-                pygame.K_k: "R",
-                pygame.K_l: "H_L",
-                pygame.K_h: "H_R",
-                pygame.K_u: "U",
-            }
+            kb_map = {pygame.K_j: "L", pygame.K_k: "R", pygame.K_l: "H_L", pygame.K_i: "H_R", pygame.K_u: "U"}
             if key in kb_map:
-                self._trigger_kb_strike(kb_map[key])
+                if self.calibrating:
+                    self._mark_calib_token(kb_map[key])
+                    return True
+                self.kb_active_move = kb_map[key]
+                self.kb_move_duration = 0.24 if kb_map[key] in ("H_L", "H_R", "U") else 0.19
+                self.kb_move_timer = self.kb_move_duration
+                self._process_player_strike(kb_map[key])
         return True
 
-    def _trigger_kb_strike(self, token: str) -> None:
-        self.kb_active_move = token
-        self.kb_move_duration = 0.24 if token in ("H_L", "H_R", "U") else 0.19
-        self.kb_move_timer = self.kb_move_duration
-        self._process_player_strike(token)
+    def _toggle_seat_mode(self) -> None:
+        self.seat_mode = not self.seat_mode
+        self.tracker.set_seat_mode(self.seat_mode)
+        self.adapt_banner_text = f"SEAT MODE: {'ON (DESK/CHAIR)' if self.seat_mode else 'OFF (STANDING)'}"
+        self.adapt_banner_timer = 2.0
+
+    def _mark_calib_token(self, token: str) -> None:
+        if token in ("L", "R"):
+            self.calib_done["JAB"] = True
+        elif token in ("H_L", "H_R"):
+            self.calib_done["HOOK"] = True
+        elif token == "U":
+            self.calib_done["UPPER"] = True
+
+    def _update_calibration(self, dt: float, snapshot: PoseSnapshot) -> None:
+        self.elapsed += dt
+        self.calibration_timer -= dt
+        if snapshot.is_guarding or (self.keyboard_mode and pygame.key.get_pressed()[pygame.K_f]):
+            self.calib_done["GUARD"] = True
+        for tok in self.tracker.pop_moves():
+            self._mark_calib_token(tok)
+        self.camera.target = (0.0, 95.0, 0.0)
+        self._update_visuals_only(dt)
+        if all(self.calib_done.values()) or self.calibration_timer <= 0.0:
+            self.calibrating = False
+            self.tracker.calibrate()
+            self._save_calib_profile()
+            self.sound.play("wheel_spin")
+            self.adapt_banner_text = "DOJO CALIBRATION COMPLETE — MAHORAGA AWAKENS!"
+            self.adapt_banner_timer = 2.4
 
     def _trigger_shadow_dash(self) -> None:
-        if not self.has_energy_powers:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, f"UNLOCKS AT {config.UNLOCK_ENERGY_HITS} HITS", config.GRAY, 0.7, 0.7)
-            )
+        if not self.has_energy_powers or self.player_energy < config.DASH_COST or self.dash_timer > 0.0:
             return
-        if self.player_energy < config.DASH_COST or self.dash_timer > 0.0:
-            return
+        self.player_stamina = max(0.0, self.player_stamina - config.STAMINA_DASH_COST)
         keys = pygame.key.get_pressed()
-        cam_fx = math.sin(self.camera.yaw)
-        cam_fz = math.cos(self.camera.yaw)
-        cam_rx = cam_fz
-        cam_rz = -cam_fx
-
-        move_f = (1.0 if keys[pygame.K_w] else 0.0) - (1.0 if keys[pygame.K_s] else 0.0)
-        move_r = (1.0 if keys[pygame.K_d] else 0.0) - (1.0 if keys[pygame.K_a] else 0.0)
-        if abs(move_f) < 0.1 and abs(move_r) < 0.1:
-            # Default dash forward toward target
-            dx = math.sin(self.p_yaw)
-            dz = math.cos(self.p_yaw)
+        cam_fx, cam_fz = math.sin(self.camera.yaw), math.cos(self.camera.yaw)
+        cam_rx, cam_rz = cam_fz, -cam_fx
+        mf = (1.0 if keys[pygame.K_w] else 0.0) - (1.0 if keys[pygame.K_s] else 0.0)
+        mr = (1.0 if keys[pygame.K_d] else 0.0) - (1.0 if keys[pygame.K_a] else 0.0)
+        if abs(mf) < 0.1 and abs(mr) < 0.1:
+            dx, dz = math.sin(self.p_yaw), math.cos(self.p_yaw)
         else:
-            mag = math.hypot(move_f, move_r)
-            move_f /= mag
-            move_r /= mag
-            dx = cam_fx * move_f + cam_rx * move_r
-            dz = cam_fz * move_f + cam_rz * move_r
-
-        self.player_energy = max(0.0, self.player_energy - config.DASH_COST)
-        self.dash_vx = dx * config.DASH_SPEED
-        self.dash_vz = dz * config.DASH_SPEED
+            mag = math.hypot(mf, mr)
+            dx = (cam_fx * mf + cam_rx * mr) / mag
+            dz = (cam_fz * mf + cam_rz * mr) / mag
+        self.player_energy -= config.DASH_COST
+        self.dash_vx, self.dash_vz = dx * config.DASH_SPEED, dz * config.DASH_SPEED
         self.dash_timer = config.DASH_DURATION
         self.dash_invuln_timer = config.DASH_DURATION + 0.08
         self.sound.play("punch_light")
-        self.floating_texts.append(
-            FloatingText3D(self.px, 165.0 + self.py, self.pz, 30.0, "SHADOW STEP!", config.CYAN, 0.55, 0.55)
-        )
 
     def _trigger_black_flash(self) -> None:
-        if not self.has_black_flash:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, f"BLACK FLASH AT {config.UNLOCK_BLACK_FLASH_HITS} HITS", config.GRAY, 0.7, 0.7)
-            )
-            return
-        if self.player_energy < config.BLACK_FLASH_COST:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, "NEED 50 ENERGY!", config.GRAY, 0.7, 0.7)
-            )
+        if not self.has_black_flash or self.player_energy < config.BLACK_FLASH_COST:
             return
         self.player_energy -= config.BLACK_FLASH_COST
-        self.kb_active_move = "R"
-        self.kb_move_duration = 0.28
-        self.kb_move_timer = 0.28
-
+        self.kb_active_move = "BF"
+        self.kb_move_duration = 0.34
+        self.kb_move_timer = 0.34
         self.sound.play("combo_finisher")
-        self.hitstop_timer = 0.08
-        self.shake_intensity = 20.0
-        self.arena_pulse_color = config.VIOLET
-        self.arena_pulse_timer = 0.65
+        self.hitstop_timer = 0.06
+        self.invert_flash_timer = 0.07
+        self.slowmo_timer = 0.25
+        self.camera.trigger_impact_swing(side=random.choice((-1, 1)))
+        self.lightning_center = (self.bx, 145.0, self.bz)
+        self.lightning_color = (230, 40, 70)
+        self.lightning_core = (10, 10, 15)
+        self.shake_intensity = 24.0
         self.shockwaves.append(Shockwave3D(self.px, 4.0, self.pz, 340.0, config.VIOLET, 0.55, 0.55))
 
-        if self.sandbox_mode == "TARGET RANGE":
-            for bag in self.bags:
-                if math.hypot(bag.x - self.px, bag.z - self.pz) <= 320.0:
-                    bag.vel_x += (bag.x - self.px) * 2.5
-                    bag.vel_z += (bag.z - self.pz) * 2.5
-                    bag.hits += 3
-                    bag.flash_timer = 0.25
-                    self._spawn_burst_3d(bag.x, 130.0, bag.z, config.VIOLET, 24)
-            return
-
-        dist = math.hypot(self.bx - self.px, self.bz - self.pz)
-        if dist <= 310.0:
+        if math.hypot(self.bx - self.px, self.bz - self.pz) <= 310.0 and self.sandbox_mode != "TARGET RANGE":
             outcome = self.adapter.register_technique("BLACK_FLASH", config.BLACK_FLASH_DAMAGE)
             if outcome.immune:
                 self.sound.play("parry")
-                self._spawn_burst_3d(self.bx, 145.0, self.bz, config.GOLD_BRIGHT, 28)
-                self.floating_texts.append(
-                    FloatingText3D(self.bx, 200.0, self.bz, 55.0, "ADAPTED! BLACK FLASH 0 DMG", config.GOLD_BRIGHT, 1.1, 1.1)
-                )
-                if self.boss_aggressive:
-                    self.boss_state = "PARRY_COUNTER"
-                    self.boss_state_timer = 0.35
-                    self.boss_hit_resolved = False
+                self.floating_texts.append(FloatingText3D(self.bx, 200.0, self.bz, 55.0, "ADAPTED! 0 DMG", config.GOLD_BRIGHT, 1.0, 1.0))
                 return
-
-            dmg = outcome.damage_dealt
-            self.boss_hp = max(0.0, self.boss_hp - dmg)
+            self.black_flashes_landed += 1
+            self.boss_hp = max(0.0, self.boss_hp - outcome.damage_dealt)
             self.boss_state = "STAGGER"
             self.boss_state_timer = 0.55
-            self.active_combo_banner = f"BLACK FLASH! (-{int(round(dmg))})"
+            self._boss_recoil = -48.0
+            dfx, dfz = self.bx - self.px, self.bz - self.pz
+            dl = math.hypot(dfx, dfz) or 1.0
+            self.b_vx += (dfx / dl) * 540.0
+            self.b_vz += (dfz / dl) * 540.0
+            self.p_vx -= (dfx / dl) * 220.0
+            self.p_vz -= (dfz / dl) * 220.0
+            self.p_vy = max(self.p_vy, 85.0)
+            self.active_combo_banner = f"BLACK FLASH! (-{int(round(outcome.damage_dealt))})"
             self.active_combo_color = config.VIOLET
             self.active_combo_timer = 1.6
-            self._spawn_burst_3d(self.bx, 145.0, self.bz, config.VIOLET, 38)
-            self._spawn_burst_3d(self.bx, 145.0, self.bz, config.CRIMSON, 18)
-            self.floating_texts.append(
-                FloatingText3D(self.bx, 200.0, self.bz, 55.0, f"BLACK FLASH -{int(round(dmg))}!", config.VIOLET, 1.1, 1.1)
-            )
-        else:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 185.0 + self.py, self.pz, 35.0, "BLACK FLASH (OUT OF RANGE)", config.VIOLET, 0.8, 0.8)
-            )
+            self.particle_sys.spawn_black_flash(self.bx, 145.0, self.bz)
+            self.impact_bursts.append(ImpactBurst3D(self.bx, 145.0, self.bz, (230, 40, 70), 45, 520.0, 0.32, 0.32, random.randint(1, 9999)))
 
     def _trigger_cursed_cleave(self) -> None:
-        if not self.has_energy_powers:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, f"CLEAVE AT {config.UNLOCK_ENERGY_HITS} HITS", config.GRAY, 0.7, 0.7)
-            )
-            return
-        if self.player_energy < config.CLEAVE_COST:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, "NEED 35 ENERGY!", config.GRAY, 0.7, 0.7)
-            )
+        if not self.has_energy_powers or self.player_energy < config.CLEAVE_COST:
             return
         self.player_energy -= config.CLEAVE_COST
-        fx = math.sin(self.p_yaw)
-        fz = math.cos(self.p_yaw)
-        self.projectiles.append(
-            SlashProjectile3D(
-                x=self.px + fx * 40.0,
-                y=120.0 + self.py,
-                z=self.pz + fz * 40.0,
-                vx=fx * 760.0,
-                vz=fz * 760.0,
-                yaw=self.p_yaw,
-                color=config.CYAN,
-                life=1.1,
-            )
-        )
+        fx, fz = math.sin(self.p_yaw), math.cos(self.p_yaw)
+        self.projectiles.append(SlashProjectile3D(self.px + fx * 40.0, 120.0 + self.py, self.pz + fz * 40.0, fx * 760.0, fz * 760.0, self.p_yaw, config.CYAN, 1.1))
         self.sound.play("punch_heavy")
-        self.floating_texts.append(
-            FloatingText3D(self.px, 175.0 + self.py, self.pz, 35.0, "CURSED CLEAVE!", config.CYAN, 0.7, 0.7)
-        )
 
     def _trigger_domain_expansion(self) -> None:
         if not self.has_domain:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, f"DOMAIN AT {config.UNLOCK_DOMAIN_HITS} HITS", config.GRAY, 0.7, 0.7)
-            )
             return
         cost = 0.0 if self.awakened_mode else config.DOMAIN_COST
         if self.player_energy < cost:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, "NEED 75 ENERGY!", config.GRAY, 0.7, 0.7)
-            )
             return
         self.player_energy -= cost
         self.domain_timer = config.DOMAIN_DURATION
+        self.domain_dome_timer = 0.80
+        self.domain_motes_spawned = False
         self.domain_center = (self.px, self.pz)
+        self.adapter.freeze_wheel(config.DOMAIN_WHEEL_FREEZE)
         self.sound.play("wheel_spin")
         self.hitstop_timer = 0.06
+        self.camera.trigger_impact_swing(1)
         self.shake_intensity = 14.0
-        self.arena_pulse_color = config.VIOLET
-        self.arena_pulse_timer = 1.0
         self.shockwaves.append(Shockwave3D(self.px, 4.0, self.pz, config.DOMAIN_RADIUS, config.VIOLET, 0.65, 0.65))
         self.active_combo_banner = "DOMAIN EXPANSION: CURSED VOID"
         self.active_combo_color = config.VIOLET
@@ -607,185 +710,158 @@ class MahoragaArena3DGame:
 
     def _trigger_hollow_purple(self) -> None:
         if not self.has_purple:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, f"PURPLE AT {config.UNLOCK_PURPLE_HITS} HITS", config.GRAY, 0.7, 0.7)
-            )
             return
         cost = 0.0 if self.awakened_mode else config.HOLLOW_PURPLE_COST
         if self.player_energy < cost:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 30.0, "NEED 80 ENERGY!", config.GRAY, 0.7, 0.7)
-            )
             return
         self.player_energy -= cost
-        fx = math.sin(self.p_yaw)
-        fz = math.cos(self.p_yaw)
-        self.projectiles.append(
-            SlashProjectile3D(
-                x=self.px + fx * 55.0,
-                y=130.0 + self.py,
-                z=self.pz + fz * 55.0,
-                vx=fx * 540.0,
-                vz=fz * 540.0,
-                yaw=self.p_yaw,
-                color=config.VIOLET,
-                life=1.6,
-                is_purple=True,
-                damage=config.HOLLOW_PURPLE_DAMAGE,
-                radius=62.0,
-            )
-        )
+        fx, fz = math.sin(self.p_yaw), math.cos(self.p_yaw)
+        self.projectiles.append(SlashProjectile3D(self.px + fx * 55.0, 130.0 + self.py, self.pz + fz * 55.0, fx * 540.0, fz * 540.0, self.p_yaw, config.VIOLET, 1.6, is_purple=True, damage=config.HOLLOW_PURPLE_DAMAGE, radius=62.0))
+        # Physical Hollow Purple blast recoil on the player
+        self.p_vx -= fx * 380.0
+        self.p_vz -= fz * 380.0
+        self.p_vy = max(self.p_vy, 115.0)
         self.sound.play("combo_finisher")
-        self.hitstop_timer = 0.05
-        self.shake_intensity = 14.0
+        self.hitstop_timer = config.HITSTOP_DURATION
+        self.invert_flash_timer = 0.07
+        self.slowmo_timer = 0.35
+        self.camera.trigger_impact_swing(-1)
+        self.lightning_center = (self.px, 130.0 + self.py, self.pz)
+        self.shake_intensity = 16.0
         self.active_combo_banner = "HOLLOW TECHNIQUE: PURPLE"
         self.active_combo_color = config.VIOLET
         self.active_combo_timer = 1.6
 
-    def _update(self, dt: float, snapshot: PoseSnapshot) -> None:
+    def _update(self, dt: float, snapshot: PoseSnapshot, cam_dt: Optional[float] = None) -> None:
         self.elapsed += dt
+        self.fight_time += dt
+        v_dt = cam_dt if cam_dt is not None else dt
         keys = pygame.key.get_pressed()
 
-        # Passive energy trickle (locked until 15 hits / Level 2)
         if self.has_energy_powers:
             regen = config.AWAKENED_ENERGY_REGEN if self.awakened_mode else 3.5
             self.player_energy = min(config.MAX_ENERGY, self.player_energy + regen * dt)
         else:
             self.player_energy = 0.0
 
-        # Active Domain Expansion tick & boss suppression
+        if self.domain_dome_timer > 0.0:
+            self.domain_dome_timer = max(0.0, self.domain_dome_timer - dt)
+            if self.domain_dome_timer <= 0.0 and not self.domain_motes_spawned:
+                self.domain_motes_spawned = True
+                self.particle_sys.spawn_domain_motes(self.px, 120.0, self.pz)
+
         if self.domain_timer > 0.0:
-            self.domain_timer = max(0.0, self.domain_timer - dt)
+            self.domain_timer = max(0.0, self.domain_timer - v_dt)
             if self.sandbox_mode != "TARGET RANGE":
-                dist_dom = math.hypot(self.bx - self.domain_center[0], self.bz - self.domain_center[1])
-                if dist_dom <= config.DOMAIN_RADIUS:
-                    self.boss_hp = max(0.0, self.boss_hp - 8.0 * dt)
-                    # Slow boss attack cooldown inside Domain
-                    self.boss_attack_cooldown += 0.55 * dt
+                self.boss_hp = max(0.0, self.boss_hp - 8.0 * dt)
 
-        # Camera keyboard orbit
-        if keys[pygame.K_q] or keys[pygame.K_LEFT]:
-            self.camera.yaw -= config.CAMERA_ORBIT_SPEED * dt
-        if keys[pygame.K_e] or keys[pygame.K_RIGHT]:
-            self.camera.yaw += config.CAMERA_ORBIT_SPEED * dt
-        if keys[pygame.K_UP]:
-            self.camera.pitch += config.CAMERA_ORBIT_SPEED * 0.6 * dt
-        if keys[pygame.K_DOWN]:
-            self.camera.pitch -= config.CAMERA_ORBIT_SPEED * 0.6 * dt
+        if keys[pygame.K_LEFT]:
+            self.camera.yaw -= config.CAMERA_ORBIT_SPEED * v_dt
+            self.auto_follow_cam = False
+        if keys[pygame.K_RIGHT]:
+            self.camera.yaw += config.CAMERA_ORBIT_SPEED * v_dt
+            self.auto_follow_cam = False
 
-        cam_fx = math.sin(self.camera.yaw)
-        cam_fz = math.cos(self.camera.yaw)
-        cam_rx = cam_fz
-        cam_rz = -cam_fx
+        cam_fx, cam_fz = math.sin(self.camera.yaw), math.cos(self.camera.yaw)
+        cam_rx, cam_rz = cam_fz, -cam_fx
 
-        # Dash movement override
         if self.dash_invuln_timer > 0.0:
             self.dash_invuln_timer = max(0.0, self.dash_invuln_timer - dt)
+        if self.dodge_cooldown > 0.0:
+            self.dodge_cooldown = max(0.0, self.dodge_cooldown - dt)
+        if self.auto_dash_cooldown > 0.0:
+            self.auto_dash_cooldown = max(0.0, self.auto_dash_cooldown - dt)
+        if self.parry_counter_timer > 0.0:
+            self.parry_counter_timer = max(0.0, self.parry_counter_timer - dt)
+        if not (self.kb_active_move or self.webcam_punch_anim or self.dash_timer > 0.0):
+            self.player_stamina = min(config.STAMINA_MAX, self.player_stamina + config.STAMINA_REGEN * dt)
+
+        # Integrate player & boss physical recoil/knockback velocities
+        self.px += self.p_vx * dt
+        self.pz += self.p_vz * dt
+        p_drag = math.exp(-9.0 * dt)
+        self.p_vx *= p_drag
+        self.p_vz *= p_drag
+
+        self.bx += self.b_vx * dt
+        self.bz += self.b_vz * dt
+        b_drag = math.exp(-8.5 * dt)
+        self.b_vx *= b_drag
+        self.b_vz *= b_drag
 
         if self.dash_timer > 0.0:
             self.dash_timer = max(0.0, self.dash_timer - dt)
             self.px += self.dash_vx * dt
             self.pz += self.dash_vz * dt
-            self.afterimages.append(
-                Afterimage3D(self.px, 110.0 + self.py, self.pz, 22.0, config.CYAN, 0.22, 0.22)
-            )
+            self.afterimages.append(Afterimage3D(self.px, 110.0 + self.py, self.pz, 22.0, config.CYAN, 0.22, 0.22))
         elif self.keyboard_mode:
-            move_f = (1.0 if keys[pygame.K_w] else 0.0) - (1.0 if keys[pygame.K_s] else 0.0)
-            move_r = (1.0 if keys[pygame.K_d] else 0.0) - (1.0 if keys[pygame.K_a] else 0.0)
-            mag = math.hypot(move_f, move_r)
-            if mag > 1e-4:
-                move_f /= mag
-                move_r /= mag
-                speed = config.PLAYER_MOVE_SPEED_3D * (config.AWAKENED_SPEED_MULT if self.awakened_mode else 1.0)
-                vx = (cam_fx * move_f + cam_rx * move_r) * speed
-                vz = (cam_fz * move_f + cam_rz * move_r) * speed
-                self.px += vx * dt
-                self.pz += vz * dt
+            mf = (1.0 if keys[pygame.K_w] else 0.0) - (1.0 if keys[pygame.K_s] else 0.0)
+            mr = (1.0 if keys[pygame.K_d] else 0.0) - (1.0 if keys[pygame.K_a] else 0.0)
+            if abs(mf) > 0 or abs(mr) > 0:
+                mag = math.hypot(mf, mr)
+                spd = config.PLAYER_MOVE_SPEED_3D * (config.AWAKENED_SPEED_MULT if self.awakened_mode else 1.0)
+                self.px += ((cam_fx * mf + cam_rx * mr) / mag) * spd * dt
+                self.pz += ((cam_fz * mf + cam_rz * mr) / mag) * spd * dt
 
         if self.keyboard_mode:
             self.kb_crouching = bool(keys[pygame.K_c])
             self.kb_guarding = bool(keys[pygame.K_f]) and not self.kb_crouching
+            self.player_lean_x = (1.0 if keys[pygame.K_d] else 0.0) - (1.0 if keys[pygame.K_a] else 0.0)
             if self.kb_move_timer > 0.0:
                 self.kb_move_timer = max(0.0, self.kb_move_timer - dt)
                 if self.kb_move_timer <= 0.0:
                     self.kb_active_move = None
-            is_guarding = self.kb_guarding
-            is_crouching = self.kb_crouching
+            is_guarding, is_crouching = self.kb_guarding, self.kb_crouching
             self.tracker.pop_moves()
         else:
-            if self.auto_dash_cooldown > 0.0:
-                self.auto_dash_cooldown = max(0.0, self.auto_dash_cooldown - dt)
-
-            if self.dash_timer <= 0.0:
-                strafe = snapshot.lean_x * config.PLAYER_MOVE_SPEED_3D * 0.85
-                rx = math.cos(self.p_yaw)
-                rz = -math.sin(self.p_yaw)
-                self.px += rx * strafe * dt
-                self.pz += rz * strafe * dt
-
-                # Autonomous Shadow Step Dash on hard lean (once unlocked)
-                if (
-                    self.has_energy_powers
-                    and abs(snapshot.lean_x) > 0.72
-                    and self.auto_dash_cooldown <= 0.0
-                    and self.player_energy >= config.DASH_COST
-                ):
-                    sign = 1.0 if snapshot.lean_x > 0 else -1.0
-                    self.player_energy -= config.DASH_COST
-                    self.dash_vx = rx * sign * config.DASH_SPEED
-                    self.dash_vz = rz * sign * config.DASH_SPEED
-                    self.dash_timer = config.DASH_DURATION
-                    self.dash_invuln_timer = config.DASH_DURATION + 0.08
-                    self.auto_dash_cooldown = 1.25
-                    self.sound.play("punch_light")
-                    self.floating_texts.append(
-                        FloatingText3D(self.px, 165.0 + self.py, self.pz, 30.0, "SHADOW STEP!", config.CYAN, 0.55, 0.55)
-                    )
-
-            # Autonomous Awakened Power Form when Cursed Energy reaches 100% (once unlocked)
-            if self.has_domain and not self.awakened_mode and self.player_energy >= config.MAX_ENERGY - 0.5:
-                self.awakened_mode = True
-                self.adapt_banner_text = "AUTO-AWAKENED: POWER FORM UNLEASHED!"
-                self.adapt_banner_timer = 2.4
-                self.sound.play("wheel_spin")
-                self.shockwaves.append(Shockwave3D(self.px, 4.0, self.pz, 220.0, config.VIOLET, 0.45, 0.45))
-                self._spawn_burst_3d(self.px, 120.0 + self.py, self.pz, config.VIOLET, 24)
-
-            is_guarding = snapshot.is_guarding
-            is_crouching = snapshot.is_crouching
+            rx, rz = math.cos(self.p_yaw), -math.sin(self.p_yaw)
+            self.px += rx * snapshot.lean_x * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+            self.pz += rz * snapshot.lean_x * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+            self.player_lean_x = snapshot.lean_x
+            is_guarding, is_crouching = snapshot.is_guarding, snapshot.is_crouching
+            if (
+                abs(snapshot.lean_x) >= 0.72
+                and self.auto_dash_cooldown <= 0.0
+                and self.dash_timer <= 0.0
+                and self.has_energy_powers
+                and self.player_energy >= config.DASH_COST
+            ):
+                side_d = 1.0 if snapshot.lean_x > 0 else -1.0
+                self.player_energy -= config.DASH_COST
+                self.player_stamina = max(0.0, self.player_stamina - config.STAMINA_DASH_COST)
+                self.dash_vx, self.dash_vz = rx * side_d * config.DASH_SPEED, rz * side_d * config.DASH_SPEED
+                self.dash_timer = config.DASH_DURATION
+                self.dash_invuln_timer = config.DASH_DURATION + 0.08
+                self.auto_dash_cooldown = 0.90
+                self.sound.play("dodge_whoosh")
+                self.floating_texts.append(FloatingText3D(self.px, 175.0 + self.py, self.pz, 35.0, "WEBCAM DASH!", config.CYAN, 0.8, 0.8))
+            if snapshot.purple_hold_progress > 0.50:
+                if not self._purple_charge_sound_played:
+                    self._purple_charge_sound_played = True
+                    self.sound.play("purple_charge")
+            else:
+                self._purple_charge_sound_played = False
+            charge = max(snapshot.purple_hold_progress, snapshot.domain_hold_progress)
+            if charge > 0.08 and (self.awakened_mode or self.player_energy >= config.DOMAIN_COST):
+                self.camera.set_handsign_charge(charge, True)
             if self.webcam_punch_timer > 0.0:
                 self.webcam_punch_timer = max(0.0, self.webcam_punch_timer - dt)
                 if self.webcam_punch_timer <= 0.0:
                     self.webcam_punch_anim = None
+            for tok in self.tracker.pop_moves():
+                if tok == "PURPLE_HOLD":
+                    self._trigger_hollow_purple()
+                elif tok == "DOMAIN_HOLD":
+                    self._trigger_domain_expansion()
+                elif tok == "DOUBLE_THRUST":
+                    self._trigger_black_flash()
+                elif tok == "CLEAVE_GESTURE":
+                    self._trigger_cursed_cleave()
+                elif tok in config.MOVE_DAMAGE:
+                    self.webcam_punch_anim = tok
+                    self.webcam_punch_timer = 0.22
+                    self._process_player_strike(tok)
 
-            for token in self.tracker.pop_moves():
-                if token == "HANDS_UP":
-                    if self.domain_timer <= 0.0 and (self.awakened_mode or self.player_energy >= config.DOMAIN_COST):
-                        self._trigger_domain_expansion()
-                    else:
-                        self._trigger_hollow_purple()
-                    continue
-                if token == "DOUBLE_THRUST":
-                    if self.player_energy >= config.BLACK_FLASH_COST:
-                        self._trigger_black_flash()
-                    elif self.player_energy >= config.CLEAVE_COST:
-                        self._trigger_cursed_cleave()
-                    continue
-
-                # Autonomous boxing step-in footwork if slightly out of range
-                if self.sandbox_mode != "TARGET RANGE":
-                    dist_b = math.hypot(self.bx - self.px, self.bz - self.pz)
-                    if dist_b > config.STRIKE_REACH_3D * 0.90:
-                        step = min(65.0, dist_b - 135.0)
-                        if step > 0.0:
-                            self.px += math.sin(self.p_yaw) * step
-                            self.pz += math.cos(self.p_yaw) * step
-
-                self.webcam_punch_anim = token
-                self.webcam_punch_timer = 0.22
-                self._process_player_strike(token)
-
-        # Vertical jump physics
         if self.py > 0.0 or self.p_vy > 0.0:
             self.py += self.p_vy * dt
             self.p_vy -= config.GRAVITY_3D * dt
@@ -796,110 +872,101 @@ class MahoragaArena3DGame:
         lim = config.WORLD_HALF_SIZE - 55.0
         self.px = max(-lim, min(lim, self.px))
         self.pz = max(-lim, min(lim, self.pz))
+        self.bx = max(-lim, min(lim, self.bx))
+        self.bz = max(-lim, min(lim, self.bz))
 
-        self._update_facing_angles()
+        if self.sandbox_mode != "TARGET RANGE":
+            dx, dz = self.bx - self.px, self.bz - self.pz
+            if math.hypot(dx, dz) > 10.0:
+                self.p_yaw = math.atan2(dx, dz)
+                self.b_yaw = math.atan2(-dx, -dz)
+
         self._update_projectiles(dt)
 
-        # Update 3D heavy bags spring physics
-        for bag in self.bags:
-            if bag.flash_timer > 0.0:
-                bag.flash_timer = max(0.0, bag.flash_timer - dt)
-            bag.vel_x += (-28.0 * bag.sway_x - 6.5 * bag.vel_x) * dt
-            bag.vel_z += (-28.0 * bag.sway_z - 6.5 * bag.vel_z) * dt
-            bag.sway_x += bag.vel_x * dt
-            bag.sway_z += bag.vel_z * dt
-
-        # Prune combo buffer
         now = time.perf_counter()
         while self.combo_buffer and (now - self.combo_buffer[0][0]) > config.COMBO_WINDOW:
             self.combo_buffer.popleft()
 
-        # Update Mahoraga AI & Anti-Turtle
         if self.sandbox_mode != "TARGET RANGE":
-            should_slam = self.adapter.update(dt, is_guarding)
+            if is_guarding and not self.was_guarding:
+                self.guard_start_time = self.elapsed
+            self.was_guarding = is_guarding
+
             if (
-                should_slam
-                and self.boss_aggressive
-                and self.boss_state in ("IDLE", "WINDUP")
+                not self.boss_enraged
+                and self.sandbox_mode in ("BOSS FIGHT", "OVERDRIVE POWER", "ENDLESS SURVIVAL")
+                and (self.boss_hp <= self.level_cfg["boss_hp"] * 0.50 or self.adapter.wheel_spins >= 6)
             ):
+                self.boss_enraged = True
+                self.adapt_banner_text = "MAHORAGA ENRAGED: PHASE 2!"
+                self.adapt_banner_timer = 2.4
+                self.sound.play("wheel_spin")
+                self.shake_intensity = max(self.shake_intensity, 12.0)
+
+            if self.adapter.update(dt, is_guarding) and self.boss_aggressive and self.boss_state in ("IDLE", "WINDUP"):
                 self.boss_state = "OVERHEAD_TELEGRAPH"
                 self.boss_state_timer = config.OVERHEAD_SLAM_TELEGRAPH
-                self.boss_hit_resolved = False
                 self.sound.play("slam_warning")
 
             for spin in self.adapter.pop_wheel_spins():
                 self.wheel_target_deg += config.WHEEL_STEP_DEG
                 self.wheel_flash_timer = 0.55
-                self.adapt_banner_text = spin.banner_text
+                self.boss_hp = min(self.level_cfg["boss_hp"], self.boss_hp + config.WHEEL_SPIN_HEAL)
+                self.adapt_banner_text = f"{spin.banner_text} (+15 HP | {self.adapter.wheel_spins}/8)"
                 self.adapt_banner_timer = 2.6
-                self.arena_pulse_color = config.GOLD
-                self.arena_pulse_timer = 0.50
                 self.sound.play("wheel_spin")
-                self._spawn_burst_3d(self.bx, 250.0, self.bz, config.GOLD, 20)
+                self.camera.trigger_wheel_tilt()
+                self.shockwaves.append(Shockwave3D(self.bx, 250.0, self.bz, 175.0, (255, 200, 40), 0.55, 0.55))
+                self.particle_sys.spawn_wheel_dust(self.bx, 250.0, self.bz)
 
             self._update_boss(dt, is_guarding, is_crouching)
-        else:
-            self.adapter.pop_wheel_spins()
 
-        if self.sandbox_mode == "TRAINING SANDBOX":
-            self.player_hp = min(config.PLAYER_MAX_HP, self.player_hp + 12.0 * dt)
-            if self.boss_hp <= 1.0:
-                self.boss_hp = self.level_cfg["boss_hp"]
-                self.adapt_banner_text = "TRAINING DUMMY RESTORED"
-                self.adapt_banner_timer = 1.4
-
-        # Smooth camera follow (auto-orbits behind player facing the enemy)
-        manual_orbit = (
-            self.dragging_mouse
-            or keys[pygame.K_q]
-            or keys[pygame.K_e]
-            or keys[pygame.K_LEFT]
-            or keys[pygame.K_RIGHT]
-        )
-        if self.auto_follow_cam and not manual_orbit:
+        if self.auto_follow_cam and not self.dragging_mouse and not (keys[pygame.K_LEFT] or keys[pygame.K_RIGHT]):
             desired_yaw = self.p_yaw + 0.22
             yaw_diff = ((desired_yaw - self.camera.yaw + math.pi) % math.tau) - math.pi
-            self.camera.yaw += yaw_diff * min(1.0, dt * 6.5)
+            self.camera.yaw += yaw_diff * min(1.0, v_dt * 2.2)
 
-        if self.sandbox_mode == "TARGET RANGE":
-            tx, ty, tz = self.px, 95.0 + self.py * 0.4, self.pz
-        else:
-            tx = 0.42 * self.px + 0.58 * self.bx
-            ty = 105.0 + self.py * 0.25
-            tz = 0.42 * self.pz + 0.58 * self.bz
+        tx = 0.42 * self.px + 0.58 * self.bx
+        ty = 105.0 + self.py * 0.25
+        tz = 0.42 * self.pz + 0.58 * self.bz
         self.camera.target = (
-            self.camera.target[0] + (tx - self.camera.target[0]) * min(1.0, dt * 8.0),
-            self.camera.target[1] + (ty - self.camera.target[1]) * min(1.0, dt * 8.0),
-            self.camera.target[2] + (tz - self.camera.target[2]) * min(1.0, dt * 8.0),
+            self.camera.target[0] + (tx - self.camera.target[0]) * min(1.0, v_dt * 8.0),
+            self.camera.target[1] + (ty - self.camera.target[1]) * min(1.0, v_dt * 8.0),
+            self.camera.target[2] + (tz - self.camera.target[2]) * min(1.0, v_dt * 8.0),
         )
 
-        self._update_visuals_only(dt)
+        self._update_visuals_only(v_dt)
 
-        if self.sandbox_mode in ("BOSS FIGHT", "OVERDRIVE POWER"):
+        if self.sandbox_mode in ("BOSS FIGHT", "OVERDRIVE POWER", "ENDLESS SURVIVAL"):
             if self.boss_hp <= 0.0:
-                if self.level_idx < len(config.LEVELS) - 1:
-                    self._advance_level()
+                if self.sandbox_mode == "ENDLESS SURVIVAL":
+                    self.endless_wave += 1
+                    self.boss_enraged = False
+                    scale = 1.0 + 0.15 * (self.endless_wave - 1)
+                    self.boss_hp = self.level_cfg["boss_hp"] * scale
+                    self.player_hp = min(config.PLAYER_MAX_HP, self.player_hp + 60.0)
+                    self.adapt_banner_text = f"WAVE {self.endless_wave}: MAHORAGA RETURNS!"
+                    self.adapt_banner_timer = 2.8
+                    self.sound.play("wheel_spin")
+                elif self.level_idx < len(config.LEVELS) - 1:
+                    self.level_idx += 1
+                    self.boss_enraged = False
+                    cfg = self.level_cfg
+                    self.adapter.configure_level(cfg["max_res"], cfg["res_gain"])
+                    self.boss_hp = cfg["boss_hp"]
+                    self.player_hp = min(config.PLAYER_MAX_HP, self.player_hp + (config.PLAYER_MAX_HP - self.player_hp) * 0.5)
+                    self.adapt_banner_text = f"LEVEL CLEAR! NEXT: {cfg['name']}"
+                    self.adapt_banner_timer = 3.0
                 else:
                     self.boss_hp = 0.0
                     self.match_over = "VICTORY"
+                    score = (self.player_hp / config.PLAYER_MAX_HP) * 50 + self.black_flashes_landed * 15 + min(30, self.max_combo_count * 4) - self.fight_time * 0.2
+                    rank = "S" if score >= 65 else ("A" if score >= 45 else ("B" if score >= 25 else "C"))
+                    self._record_leaderboard(rank)
             elif self.player_hp <= 0.0:
                 self.player_hp = 0.0
                 self.match_over = "DEFEAT"
-
-    def _advance_level(self) -> None:
-        self.level_idx += 1
-        cfg = self.level_cfg
-        self.adapter.configure_level(cfg["max_res"], cfg["res_gain"])
-        self.boss_hp = cfg["boss_hp"]
-        self.player_hp = min(config.PLAYER_MAX_HP, self.player_hp + (config.PLAYER_MAX_HP - self.player_hp) * 0.5)
-        self.bx, self.bz = 0.0, 170.0
-        self.px, self.pz = 0.0, -170.0
-        self.boss_state = "IDLE"
-        self.boss_attack_cooldown = cfg["attack_interval"]
-        self.sound.play("wheel_spin")
-        self.shockwaves.append(Shockwave3D(self.bx, 4.0, self.bz, 320.0, config.GOLD, 0.55, 0.55))
-        self.adapt_banner_text = f"LEVEL CLEAR! NEXT: {cfg['name']}"
-        self.adapt_banner_timer = 3.2
+                self._record_leaderboard("D")
 
     def _update_projectiles(self, dt: float) -> None:
         alive: List[SlashProjectile3D] = []
@@ -909,118 +976,90 @@ class MahoragaArena3DGame:
                 continue
             proj.x += proj.vx * dt
             proj.z += proj.vz * dt
-
-            for bag in self.bags:
-                if math.hypot(bag.x - proj.x, bag.z - proj.z) < proj.radius + 24.0:
-                    bag.vel_x += proj.vx * (0.65 if proj.is_purple else 0.35)
-                    bag.vel_z += proj.vz * (0.65 if proj.is_purple else 0.35)
-                    bag.hits += 5 if proj.is_purple else 2
-                    bag.flash_timer = 0.25
-                    self._spawn_burst_3d(proj.x, proj.y, proj.z, proj.color, 20 if proj.is_purple else 14)
-
-            if (
-                not proj.hit_boss
-                and self.sandbox_mode != "TARGET RANGE"
-                and math.hypot(self.bx - proj.x, self.bz - proj.z) < proj.radius + 32.0
-            ):
+            if not proj.hit_boss and math.hypot(self.bx - proj.x, self.bz - proj.z) < proj.radius + 32.0:
                 proj.hit_boss = True
-                tech_key = "HOLLOW_PURPLE" if proj.is_purple else "CLEAVE"
-                outcome = self.adapter.register_technique(tech_key, proj.damage)
-                if outcome.immune:
-                    self.sound.play("parry")
-                    self._spawn_burst_3d(self.bx, 130.0, self.bz, config.GOLD_BRIGHT, 26)
-                    self.floating_texts.append(
-                        FloatingText3D(self.bx, 185.0, self.bz, 45.0, f"IMMUNE TO {tech_key.replace('_', ' ')}!", config.GOLD_BRIGHT, 1.0, 1.0)
-                    )
+                tech = "HOLLOW_PURPLE" if proj.is_purple else "CLEAVE"
+                outcome = self.adapter.register_technique(tech, proj.damage)
+                if proj.is_purple:
+                    self.adapter.strip_resistances()
+                    self.wheel_target_deg = 0.0
+                    self.boss_state = "STAGGER"
+                    self.boss_state_timer = 0.65
+                    p_spd = math.hypot(proj.vx, proj.vz) or 1.0
+                    self.b_vx += (proj.vx / p_spd) * 460.0
+                    self.b_vz += (proj.vz / p_spd) * 460.0
+                    self.floor_scars.append(FloorScar3D(self.bx, self.bz, 115.0, proj.yaw, (160, 32, 240), 4.0, 4.0))
                 else:
-                    dmg = outcome.damage_dealt
-                    self.boss_hp = max(0.0, self.boss_hp - dmg)
-                    self.sound.play("combo_finisher" if proj.is_purple else "punch_heavy")
-                    self.shake_intensity = max(self.shake_intensity, 20.0 if proj.is_purple else 10.0)
-                    self._spawn_burst_3d(self.bx, 130.0, self.bz, proj.color, 40 if proj.is_purple else 22)
-                    if proj.is_purple:
-                        self.shockwaves.append(Shockwave3D(self.bx, 4.0, self.bz, 320.0, config.VIOLET, 0.55, 0.55))
-                        self.boss_state = "STAGGER"
-                        self.boss_state_timer = 0.55
-                    lbl = f"PURPLE -{int(round(dmg))}!" if proj.is_purple else f"CLEAVE -{int(round(dmg))}"
-                    self.floating_texts.append(
-                        FloatingText3D(self.bx, 185.0, self.bz, 45.0, lbl, proj.color, 0.95, 0.95)
-                    )
+                    p_spd = math.hypot(proj.vx, proj.vz) or 1.0
+                    self.b_vx += (proj.vx / p_spd) * 180.0
+                    self.b_vz += (proj.vz / p_spd) * 180.0
+                self.boss_hp = max(0.0, self.boss_hp - outcome.damage_dealt)
+                self.sound.play("combo_finisher" if proj.is_purple else "punch_heavy")
+                self.shockwaves.append(Shockwave3D(self.bx, 4.0, self.bz, 280.0, proj.color, 0.45, 0.45))
                 if not proj.is_purple:
                     continue
-
             if abs(proj.x) < config.WORLD_HALF_SIZE + 80.0 and abs(proj.z) < config.WORLD_HALF_SIZE + 80.0:
                 alive.append(proj)
         self.projectiles = alive
 
-    def _update_facing_angles(self) -> None:
-        if self.sandbox_mode == "TARGET RANGE" and self.bags:
-            nearest = min(
-                self.bags,
-                key=lambda b: math.hypot(b.x - self.px, b.z - self.pz),
-            )
-            dx = nearest.x - self.px
-            dz = nearest.z - self.pz
-            if math.hypot(dx, dz) > 10.0:
-                self.p_yaw = math.atan2(dx, dz)
-        elif self.sandbox_mode != "TARGET RANGE":
-            dx = self.bx - self.px
-            dz = self.bz - self.pz
-            if math.hypot(dx, dz) > 10.0:
-                self.p_yaw = math.atan2(dx, dz)
-                self.b_yaw = math.atan2(-dx, -dz)
-
     def _process_player_strike(self, token: str) -> None:
         now = time.perf_counter()
         self.last_detected_move = token
+        self.total_punches_thrown += 1
+        self.player_punch_times.append(now)
         self.combo_buffer.append((now, token))
-
-        # Spawn fist afterimage
-        fx, fz = math.sin(self.p_yaw), math.cos(self.p_yaw)
-        self.afterimages.append(
-            Afterimage3D(self.px + fx * 65.0, 145.0 + self.py, self.pz + fz * 65.0, 12.0, config.GOLD_BRIGHT, 0.18, 0.18)
-        )
-
-        hit_bag = self._try_hit_3d_bag(token)
-        if hit_bag:
-            self.player_energy = min(config.MAX_ENERGY, self.player_energy + config.ENERGY_PER_HIT * 0.6)
+        exhausted = self.player_stamina < config.STAMINA_PUNCH_COST
+        self.player_stamina = max(0.0, self.player_stamina - config.STAMINA_PUNCH_COST)
 
         if self.sandbox_mode == "TARGET RANGE":
-            if not hit_bag:
+            drill_name, seq = self.DRILLS[self.drill_idx]
+            if token == seq[self.drill_step]:
+                self.drill_step += 1
+                if self.drill_step >= len(seq):
+                    self.drills_completed += 1
+                    self.drill_step = 0
+                    self.drill_idx = (self.drill_idx + 1) % len(self.DRILLS)
+                    self.active_combo_banner = f"DRILL COMPLETE: {drill_name}!"
+                    self.active_combo_color = config.GOLD_BRIGHT
+                    self.active_combo_timer = 1.4
+                    self.sound.play("combo_finisher")
+            else:
+                self.drill_step = 1 if token == seq[0] else 0
+            for bag in self.bags:
+                if math.hypot(bag.x - self.px, bag.z - self.pz) <= config.STRIKE_REACH_3D + 25.0:
+                    bag.hits += 1
+                    bag.flash_timer = 0.16
+                    dx_b, dz_b = bag.x - self.px, bag.z - self.pz
+                    dl_b = math.hypot(dx_b, dz_b) or 1.0
+                    bag.vel_x += (dx_b / dl_b) * 180.0
+                    bag.vel_z += (dz_b / dl_b) * 180.0
+                    self.particle_sys.spawn_hit_impact(bag.x, 145.0, bag.z, config.CYAN)
+            self.sound.play("punch_heavy" if token in ("H_L", "H_R", "U") else "punch_light")
+            return
+
+        if math.hypot(self.bx - self.px, self.bz - self.pz) > config.STRIKE_REACH_3D:
+            if not self.keyboard_mode and self.has_energy_powers and self.player_energy >= config.CLEAVE_COST:
+                self._trigger_cursed_cleave()
+            else:
                 self.sound.play("punch_light")
             return
 
-        dist_to_boss = math.hypot(self.bx - self.px, self.bz - self.pz)
-        if dist_to_boss > config.STRIKE_REACH_3D:
-            if not hit_bag:
-                # In Webcam Mode, fire a Cursed Cleave if out of melee reach with energy
-                if not self.keyboard_mode and self.player_energy >= config.CLEAVE_COST:
-                    self._trigger_cursed_cleave()
-                else:
-                    self.sound.play("punch_light")
-                    self.floating_texts.append(
-                        FloatingText3D(self.px, 165.0 + self.py, self.pz, 35.0, "WHIFF!", config.GRAY, 0.55, 0.55)
-                    )
-            return
-
-        base_dmg = config.MOVE_DAMAGE.get(token, 10.0)
-        if self.awakened_mode:
-            base_dmg *= config.AWAKENED_DAMAGE_MULT
+        base_dmg = config.MOVE_DAMAGE.get(token, 10.0) * (config.AWAKENED_DAMAGE_MULT if self.awakened_mode else 1.0)
+        if exhausted:
+            base_dmg *= 0.60
+        if self.parry_counter_timer > 0.0:
+            base_dmg *= 1.60
+            self.parry_counter_timer = 0.0
+            self.floating_texts.append(FloatingText3D(self.bx, 200.0, self.bz, 40.0, "COUNTER HIT!", config.GOLD_BRIGHT, 0.9, 0.9))
         outcome = self.adapter.register_strike(token, base_dmg)
-
-        impact_x = 0.5 * (self.px + self.bx)
-        impact_y = (165.0 if token == "U" else 135.0) + self.py
-        impact_z = 0.5 * (self.pz + self.bz)
+        ix, iy, iz = 0.5 * (self.px + self.bx), 145.0 + self.py, 0.5 * (self.pz + self.bz)
 
         if (outcome.parried or outcome.immune) and self.domain_timer <= 0.0:
             self.sound.play("parry")
             self.hitstop_timer = config.HITSTOP_DURATION
-            self.shake_intensity = 10.0
-            self._spawn_burst_3d(impact_x, impact_y, impact_z, config.GOLD_BRIGHT, 22)
-            txt = "ADAPTED! 0 DMG" if outcome.immune else "PARRIED!"
-            self.floating_texts.append(
-                FloatingText3D(impact_x, impact_y + 25.0, impact_z, 45.0, txt, config.GOLD_BRIGHT, 1.0, 1.0)
-            )
+            self.cross_flares.append(((ix, iy, iz), config.GOLD_BRIGHT, 0.25, 0.25))
+            self.particle_sys.spawn_sword_sparks(ix, iy, iz, config.GOLD_BRIGHT)
+            self.floating_texts.append(FloatingText3D(ix, iy + 25.0, iz, 45.0, "ADAPTED! 0 DMG" if outcome.immune else "PARRIED!", config.GOLD_BRIGHT, 1.0, 1.0))
             if self.boss_aggressive:
                 self.boss_state = "PARRY_COUNTER"
                 self.boss_state_timer = 0.35
@@ -1028,310 +1067,342 @@ class MahoragaArena3DGame:
             return
 
         dealt = base_dmg if self.domain_timer > 0.0 else outcome.damage_dealt
-        self._register_hit_milestone()
+        self.total_hits += 1
+        self.max_combo_count = max(self.max_combo_count, len(self.combo_buffer))
         if self.has_energy_powers:
             self.player_energy = min(config.MAX_ENERGY, self.player_energy + config.ENERGY_PER_HIT)
         self.boss_hp = max(0.0, self.boss_hp - dealt)
         is_heavy = token in ("H_L", "H_R", "U")
         self.sound.play("punch_heavy" if is_heavy else "punch_light")
-        self.shake_intensity = max(self.shake_intensity, 6.0 if is_heavy else 3.5)
+        self.shake_intensity = max(self.shake_intensity, 10.5 if is_heavy else 6.0)
+        if is_heavy:
+            self.hitstop_timer = max(self.hitstop_timer, 0.03)
+        # Physical punch lunge & knockback impulse
+        kdx, kdz = self.bx - self.px, self.bz - self.pz
+        kdl = math.hypot(kdx, kdz) or 1.0
+        kb_force = 240.0 if token in ("H_L", "H_R", "U") else 145.0
+        self.b_vx += (kdx / kdl) * kb_force
+        self.b_vz += (kdz / kdl) * kb_force
+        self.p_vx += (kdx / kdl) * 90.0
+        self.p_vz += (kdz / kdl) * 90.0
+        spark_col = config.CYAN if outcome.resistance_applied < 0.35 else config.ORANGE
+        self.particle_sys.spawn_hit_impact(ix, iy, iz, spark_col)
+        self.shockwaves.append(Shockwave3D(ix, iy, iz, 95.0, spark_col, 0.25, 0.25))
+        self.floating_texts.append(FloatingText3D(ix, iy + 20.0, iz, 40.0, f"-{int(round(dealt))}", spark_col, 0.8, 0.8))
 
-        spark_color = config.CYAN if outcome.resistance_applied < 0.35 else config.ORANGE
-        self._spawn_burst_3d(impact_x, impact_y, impact_z, spark_color, 15 if is_heavy else 9)
+        combo_info = None
+        if len(self.combo_buffer) >= 4:
+            combo_info = config.FOUR_HIT_COMBOS.get(tuple(t for _, t in list(self.combo_buffer)[-4:]))
+        if combo_info is None and len(self.combo_buffer) >= 3:
+            combo_info = config.COMBOS.get(tuple(t for _, t in list(self.combo_buffer)[-3:]))
+        if combo_info is not None:
+            self.boss_hp = max(0.0, self.boss_hp - combo_info["bonus_damage"])
+            self.sound.play("combo_finisher")
+            self.hitstop_timer = 0.06
+            self.invert_flash_timer = 0.07
+            self.slowmo_timer = 0.15
+            self.camera.trigger_impact_swing(side=random.choice((-1, 1)))
+            self.lightning_center = (ix, iy, iz)
+            self.lightning_color = (255, 242, 178)
+            self.lightning_core = (255, 255, 255)
+            self.active_combo_banner = f"COMBO FINISHER: {combo_info['name'].upper()}!"
+            self.active_combo_color = combo_info["color"]
+            self.active_combo_timer = 1.6
+            self.impact_bursts.append(ImpactBurst3D(ix, iy, iz, (255, 242, 178), 35, 580.0, 0.38, 0.38, random.randint(1, 9999)))
+            self.shockwaves.append(Shockwave3D(ix, 3.0, iz, 240.0, (255, 242, 178), 0.45, 0.45))
+            self.shockwaves.append(Shockwave3D(ix, 3.0, iz, 150.0, (255, 255, 255), 0.35, 0.35))
+            self.boss_state = "STAGGER"
+            self.boss_state_timer = 0.45
+            self.b_vx += (kdx / kdl) * 260.0
+            self.b_vz += (kdz / kdl) * 260.0
+            self.combo_buffer.clear()
 
-        dmg_txt = f"-{int(round(outcome.damage_dealt))}"
-        if outcome.resistance_applied >= 0.25:
-            dmg_txt += f" (RES {int(round(outcome.resistance_applied * 100))}%)"
-        self.floating_texts.append(
-            FloatingText3D(impact_x, impact_y + 20.0, impact_z, 40.0, dmg_txt, spark_color, 0.85, 0.85)
-        )
+    def _get_boss_adapt_speed(self) -> Tuple[float, float]:
+        """Return (adapt_progress 0..1, player_cadence_mult) so Mahoraga starts slow and ramps to player's speed."""
+        time_prog = min(1.0, self.fight_time / 75.0)
+        spin_prog = min(1.0, self.adapter.wheel_spins / float(config.TOTAL_ADAPTATION_SPINS))
+        adapt_prog = min(1.0, 0.55 * time_prog + 0.45 * spin_prog + 0.25 * max(time_prog, spin_prog))
 
-        # Check 3-hit named combos
-        if len(self.combo_buffer) >= 3:
-            last_three = tuple(tok for _, tok in list(self.combo_buffer)[-3:])
-            combo_info = config.COMBOS.get(last_three)
-            if combo_info is not None:
-                bonus = combo_info["bonus_damage"] * (1.0 - outcome.resistance_applied * 0.5)
-                self.boss_hp = max(0.0, self.boss_hp - bonus)
-                self.player_energy = min(config.MAX_ENERGY, self.player_energy + 20.0)
-                self.sound.play("combo_finisher")
-                self.hitstop_timer = config.HITSTOP_DURATION
-                self.shake_intensity = 16.0
-                self.arena_pulse_color = combo_info["color"]
-                self.arena_pulse_timer = 0.55
-                self.shockwaves.append(Shockwave3D(self.bx, 4.0, self.bz, 240.0, combo_info["color"], 0.45, 0.45))
-                self.active_combo_banner = f"{combo_info['name'].upper()}! (+{int(round(bonus))})"
-                self.active_combo_color = combo_info["color"]
-                self.active_combo_timer = 1.6
-                self._spawn_burst_3d(impact_x, impact_y, impact_z, combo_info["color"], 32)
-                self.boss_state = "STAGGER"
-                self.boss_state_timer = 0.45
-                self.combo_buffer.clear()
-                # In Webcam Mode, auto-chain Black Flash if energy is ready
-                if not self.keyboard_mode and self.player_energy >= config.BLACK_FLASH_COST:
-                    self._trigger_black_flash()
-
-    def _register_hit_milestone(self) -> None:
-        self.total_hits += 1
-        if self.total_hits == config.UNLOCK_ENERGY_HITS:
-            self.player_energy = max(self.player_energy, 50.0)
-            self.sound.play("wheel_spin")
-            self.adapt_banner_text = "15 HITS! UNLOCKED CURSED ENERGY, CLEAVE [G] & DASH [SHIFT]!"
-            self.adapt_banner_timer = 3.2
-        elif self.total_hits == config.UNLOCK_BLACK_FLASH_HITS:
-            self.sound.play("wheel_spin")
-            self.adapt_banner_text = "35 HITS! UNLOCKED BLACK FLASH [B]!"
-            self.adapt_banner_timer = 3.2
-        elif self.total_hits == config.UNLOCK_DOMAIN_HITS:
-            self.sound.play("wheel_spin")
-            self.adapt_banner_text = "60 HITS! UNLOCKED AWAKENED [X] & DOMAIN EXPANSION [T]!"
-            self.adapt_banner_timer = 3.2
-        elif self.total_hits == config.UNLOCK_PURPLE_HITS:
-            self.sound.play("wheel_spin")
-            self.adapt_banner_text = "90 HITS! UNLOCKED HOLLOW PURPLE [Y]!"
-            self.adapt_banner_timer = 3.2
-
-    def _try_hit_3d_bag(self, token: str) -> bool:
-        for bag in self.bags:
-            dx = bag.x - self.px
-            dz = bag.z - self.pz
-            dist = math.hypot(dx, dz)
-            if dist <= config.STRIKE_REACH_3D * 0.85:
-                nx = dx / max(1.0, dist)
-                nz = dz / max(1.0, dist)
-                impulse = 260.0 if token in ("H_L", "H_R", "U") else 160.0
-                bag.vel_x += nx * impulse
-                bag.vel_z += nz * impulse
-                bag.hits += 1
-                bag.flash_timer = 0.16
-                self.sound.play("punch_heavy" if impulse > 200 else "punch_light")
-                self._spawn_burst_3d(bag.x, 125.0, bag.z, config.CYAN, 12)
-                self.floating_texts.append(
-                    FloatingText3D(bag.x, 185.0, bag.z, 35.0, f"HIT #{bag.hits} ({token})", config.CYAN, 0.75, 0.75)
-                )
-                return True
-        return False
+        player_mult = 1.0
+        if len(self.player_punch_times) >= 3:
+            pts = list(self.player_punch_times)
+            intervals = [pts[i] - pts[i - 1] for i in range(1, len(pts)) if 0.08 <= (pts[i] - pts[i - 1]) <= 2.5]
+            if intervals:
+                avg_iv = sum(intervals) / len(intervals)
+                # Faster player punches (smaller interval) -> higher multiplier (up to 1.55x)
+                player_mult = max(0.75, min(1.55, 0.48 / max(0.22, avg_iv)))
+        return adapt_prog, player_mult
 
     def _update_boss(self, dt: float, is_guarding: bool, is_crouching: bool) -> None:
         if not self.boss_aggressive:
             self.boss_state = "IDLE"
             return
-
-        dx = self.px - self.bx
-        dz = self.pz - self.bz
+        dx, dz = self.px - self.bx, self.pz - self.bz
         dist = math.hypot(dx, dz)
         cfg = self.level_cfg
-        if self.boss_state == "IDLE" and dist > 195.0:
-            step = cfg["stalk_speed"] * dt
-            self.bx += (dx / dist) * step
-            self.bz += (dz / dist) * step
+        adapt_prog, player_mult = self._get_boss_adapt_speed()
+        # Start slow (0.58x) -> ramp smoothly up to player's speed (1.0..1.55x)
+        boss_tempo = (0.58 + (1.05 * player_mult - 0.58) * adapt_prog) * (1.18 if self.boss_enraged else 1.0)
+
+        # Smoothly rotate Mahoraga to face the player
+        target_yaw = math.atan2(dx, dz)
+        yaw_diff = (target_yaw - self.b_yaw + math.pi) % math.tau - math.pi
+        self.b_yaw += yaw_diff * (1.0 - math.exp(-10.0 * dt))
 
         if self.boss_state == "IDLE":
-            self.boss_attack_cooldown -= dt
-            if self.boss_attack_cooldown <= 0.0 and dist <= 235.0:
-                self.boss_state = "WINDUP"
-                self.boss_state_timer = cfg["windup"]
-                self.boss_hit_resolved = False
+            # Human-like randomized boxing footwork & rhythm scaling with boss_tempo
+            self.boss_footwork_timer -= dt * boss_tempo
+            if self.boss_footwork_timer <= 0.0:
+                self.boss_footwork_timer = random.uniform(0.35, 0.90)
+                self.boss_strafe_dir = random.choice((-1.0, 1.0, -0.5, 0.5, 0.0))
+                if dist > 225.0 and random.random() < (0.35 + 0.40 * adapt_prog):
+                    self.b_vx += (dx / max(1.0, dist)) * (210.0 * boss_tempo)
+                    self.b_vz += (dz / max(1.0, dist)) * (210.0 * boss_tempo)
+                elif dist < 130.0 and random.random() < 0.45:
+                    self.b_vx -= (dx / max(1.0, dist)) * (160.0 * boss_tempo)
+                    self.b_vz -= (dz / max(1.0, dist)) * (160.0 * boss_tempo)
 
+            if dist > 165.0:
+                self.bx += (dx / max(1.0, dist)) * cfg["stalk_speed"] * boss_tempo * dt
+                self.bz += (dz / max(1.0, dist)) * cfg["stalk_speed"] * boss_tempo * dt
+
+            strafe = (self.boss_strafe_dir * 88.0 + math.sin(self.elapsed * 2.6) * 28.0) * boss_tempo * dt
+            self.bx += (-dz / max(1.0, dist)) * strafe
+            self.bz += (dx / max(1.0, dist)) * strafe
+
+            cd_rate = boss_tempo * (1.18 if self.adapter.predicted_move else 1.0)
+            self.boss_attack_cooldown -= dt * cd_rate
+            if self.boss_attack_cooldown <= 0.0 and dist <= 275.0 * config.SWORD_REACH_MULT:
+                rep_combo = self.adapter.get_replicated_combo()
+                windup_scale = max(0.38, min(1.08, 1.05 / max(0.55, boss_tempo)))
+                if rep_combo and not is_guarding and random.random() < (0.28 + 0.35 * adapt_prog):
+                    self.boss_combo_queue = rep_combo
+                    tok = self.boss_combo_queue.pop(0)
+                    self._start_replicated_boss_move(tok, windup_mult=0.58 * windup_scale)
+                    seq_lbl = " -> ".join(config.MOVE_NAMES.get(t, t).split()[0] for t in rep_combo)
+                    self.sound.play("mimic_chime")
+                    self.floating_texts.append(FloatingText3D(self.bx, 255.0, self.bz, 30.0, f"MIMIC: {seq_lbl}", config.GOLD_BRIGHT, 1.1, 1.1))
+                elif not is_guarding and random.random() < (0.25 + 0.45 * adapt_prog):
+                    combos = (
+                        ["L", "R"],
+                        ["L", "R", "H_L"],
+                        ["R", "H_L", "U"],
+                        ["L", "H_R"],
+                        ["H_L", "R"],
+                        ["L", "U"],
+                    )
+                    self.boss_combo_queue = list(random.choice(combos))
+                    tok = self.boss_combo_queue.pop(0)
+                    self._start_replicated_boss_move(tok, windup_mult=random.uniform(0.48, 0.65) * windup_scale)
+                else:
+                    self.boss_combo_queue.clear()
+                    atk_type, arm = self.adapter.choose_attack_strategy(is_guarding, dist, random.random())
+                    if atk_type == "OVERHEAD_TELEGRAPH":
+                        self.boss_state = "OVERHEAD_TELEGRAPH"
+                        self.boss_state_timer = max(0.40, 0.72 * windup_scale)
+                        self.sound.play("warning_tone")
+                    else:
+                        self.boss_attack_type = atk_type
+                        self.boss_strike_arm = arm
+                        self.boss_move_token = "R" if arm == "RIGHT" else "L"
+                        self.boss_state = "WINDUP"
+                        self.boss_state_timer = random.uniform(0.38, 0.52) * windup_scale
         elif self.boss_state == "WINDUP":
+            if dist > 185.0:
+                self.bx += (dx / max(1.0, dist)) * cfg["stalk_speed"] * 0.65 * boss_tempo * dt
+                self.bz += (dz / max(1.0, dist)) * cfg["stalk_speed"] * 0.65 * boss_tempo * dt
             self.boss_state_timer -= dt
             if self.boss_state_timer <= 0.0:
                 self.boss_state = "STRIKE"
-                self.boss_state_timer = 0.28
-                if dist <= 255.0:
-                    self._resolve_boss_attack(
-                        cfg["damage"],
-                        unblockable=False,
-                        is_guarding=is_guarding,
-                        is_crouching=is_crouching,
-                    )
-
-        elif self.boss_state == "STRIKE":
+                self.boss_state_timer = 0.18
+                is_sword = self.boss_attack_type in ("GOLD", "WORLD_SLASH")
+                reach = (260.0 * config.SWORD_REACH_MULT) if is_sword else 255.0
+                if self.boss_attack_type == "WORLD_SLASH":
+                    reach += 45.0
+                    self.cross_flares.append(((self.px, 130.0 + self.py, self.pz), config.CRIMSON, 0.28, 0.28))
+                    self.floor_scars.append(FloorScar3D(self.px, self.pz, 95.0, self.b_yaw, config.CRIMSON, 3.8, 3.8))
+                if dist <= reach:
+                    dmg = cfg["damage"] * (1.25 if self.boss_attack_type == "WORLD_SLASH" else 1.0)
+                    self._resolve_boss_hit(dmg, self.boss_attack_type == "WORLD_SLASH", is_guarding, is_crouching, is_sword)
+        elif self.boss_state in ("STRIKE", "PARRY_COUNTER", "OVERHEAD_SLAM", "STAGGER"):
             self.boss_state_timer -= dt
-            if self.boss_state_timer <= 0.0:
-                self.boss_state = "IDLE"
-                self.boss_attack_cooldown = cfg["attack_interval"]
-
-        elif self.boss_state == "PARRY_COUNTER":
-            self.boss_state_timer -= dt
-            if not self.boss_hit_resolved and self.boss_state_timer <= 0.18:
+            if self.boss_state == "PARRY_COUNTER" and not self.boss_hit_resolved and self.boss_state_timer <= 0.14:
                 self.boss_hit_resolved = True
                 if dist <= 265.0:
-                    self._resolve_boss_attack(
-                        cfg["counter_damage"],
-                        unblockable=False,
-                        is_guarding=is_guarding,
-                        is_crouching=is_crouching,
-                    )
+                    self._resolve_boss_hit(cfg["counter_damage"], False, is_guarding, is_crouching, False)
             if self.boss_state_timer <= 0.0:
-                self.boss_state = "IDLE"
-                self.boss_attack_cooldown = cfg["attack_interval"] * 0.9
-
+                if self.boss_state == "STRIKE" and self.boss_combo_queue and dist <= 290.0 * config.SWORD_REACH_MULT:
+                    next_tok = self.boss_combo_queue.pop(0)
+                    chain_mult = max(0.28, 0.56 - 0.24 * adapt_prog) / max(0.65, player_mult)
+                    self._start_replicated_boss_move(next_tok, windup_mult=chain_mult)
+                else:
+                    self.boss_combo_queue.clear()
+                    self.boss_state = "IDLE"
+                    base_cd = random.uniform(0.32, 0.78)
+                    self.boss_attack_cooldown = max(0.18, base_cd / max(0.55, boss_tempo))
         elif self.boss_state == "OVERHEAD_TELEGRAPH":
+            if self.boss_enraged and dist > 180.0:
+                self.bx += (dx / max(1.0, dist)) * 260.0 * dt
+                self.bz += (dz / max(1.0, dist)) * 260.0 * dt
             self.boss_state_timer -= dt
             if self.boss_state_timer <= 0.0:
                 self.boss_state = "OVERHEAD_SLAM"
                 self.boss_state_timer = 0.35
                 self.sound.play("slam_hit")
-                self.shake_intensity = 15.0
-                self.shockwaves.append(Shockwave3D(self.px, 4.0, self.pz, 220.0, config.CRIMSON, 0.45, 0.45))
+                self.floor_scars.append(FloorScar3D(self.px, self.pz, 105.0, self.b_yaw, config.CRIMSON, 3.8, 3.8))
                 if dist <= 320.0:
-                    self._resolve_boss_attack(
-                        cfg["slam_damage"],
-                        unblockable=True,
-                        is_guarding=is_guarding,
-                        is_crouching=is_crouching,
-                    )
+                    self._resolve_boss_hit(cfg["slam_damage"], True, is_guarding, is_crouching, False)
 
-        elif self.boss_state == "OVERHEAD_SLAM":
-            self.boss_state_timer -= dt
-            if self.boss_state_timer <= 0.0:
-                self.boss_state = "IDLE"
-                self.boss_attack_cooldown = cfg["attack_interval"]
+    def _start_replicated_boss_move(self, token: str, windup_mult: float = 1.0) -> None:
+        self.boss_move_token = token
+        if token in ("R", "H_R"):
+            self.boss_strike_arm = "RIGHT"
+            self.boss_attack_type = "GOLD"
+        else:
+            self.boss_strike_arm = "LEFT"
+            self.boss_attack_type = "BLUE"
+        self.boss_state = "WINDUP"
+        self.boss_state_timer = config.BOSS_HEAVY_WINDUP * windup_mult
 
-        elif self.boss_state == "STAGGER":
-            self.boss_state_timer -= dt
-            if self.boss_state_timer <= 0.0:
-                self.boss_state = "IDLE"
+    def _resolve_boss_hit(self, dmg: float, unblockable: bool, is_guarding: bool, is_crouching: bool, sword: bool) -> None:
+        ddx, ddz = self.px - self.bx, self.pz - self.bz
+        ddl = math.hypot(ddx, ddz) or 1.0
+        nx, nz = ddx / ddl, ddz / ddl
 
-    def _resolve_boss_attack(
-        self,
-        raw_damage: float,
-        unblockable: bool,
-        is_guarding: bool,
-        is_crouching: bool,
-    ) -> None:
-        if self.dash_invuln_timer > 0.0:
-            self.floating_texts.append(
-                FloatingText3D(self.px, 185.0 + self.py, self.pz, 45.0, "DASH EVADED!", config.CYAN, 0.85, 0.85)
-            )
+        # Active real-life dodge: Shift Dash OR Duck/Crouch OR Lateral Slip/Lean
+        slipped = (not unblockable) and abs(self.player_lean_x) >= 0.35
+        ducked = is_crouching
+        if self.dash_invuln_timer > 0.0 or slipped or ducked:
+            if self.dodge_cooldown <= 0.0:
+                self.dodge_cooldown = 0.35
+                if self.has_energy_powers:
+                    self.player_energy = min(config.MAX_ENERGY, self.player_energy + 12.0)
+                self.sound.play("dash")
+                self.slowmo_timer = max(self.slowmo_timer, 0.10)
+                label = "DUCK DODGE!" if ducked else ("SLIP DODGE!" if slipped else "PERFECT DODGE!")
+                self.floating_texts.append(FloatingText3D(self.px, 185.0 + self.py, self.pz, 40.0, label, config.CYAN, 0.9, 0.9))
+                # Snappy lateral slip velocity perpendicular to Mahoraga
+                side = -1.0 if self.player_lean_x < 0 else 1.0
+                self.p_vx += (-nz * side) * 240.0
+                self.p_vz += (nx * side) * 240.0
             return
 
         if unblockable:
-            if is_crouching:
-                self.player_energy = min(config.MAX_ENERGY, self.player_energy + config.ENERGY_PER_DODGE)
-                self.floating_texts.append(
-                    FloatingText3D(self.px, 190.0 + self.py, self.pz, 45.0, "CROUCH DODGED! (+25 EN)", config.GREEN, 1.0, 1.0)
-                )
+            self.player_hp = max(0.0, self.player_hp - dmg)
+            self.p_vx += nx * 380.0
+            self.p_vz += nz * 380.0
+            self.p_vy = max(self.p_vy, 135.0)
+            self.shake_intensity = max(self.shake_intensity, 26.0)
+            self.hitstop_timer = max(self.hitstop_timer, 0.06)
+            self.damage_flash_timer = 0.30
+            self.camera.trigger_impact_swing(side=random.choice((-1, 1)))
+            self.particle_sys.spawn_hit_impact(self.px, 135.0 + self.py, self.pz, config.CRIMSON)
+            self.floating_texts.append(FloatingText3D(self.px, 180.0, self.pz, 40.0, f"SLAM -{int(dmg)}!", config.CRIMSON, 1.0, 1.0))
+        elif is_guarding:
+            # Active Player Parry window (0.24s after raising guard)
+            if (self.elapsed - self.guard_start_time) <= 0.24:
+                self.sound.play("parry")
+                self.hitstop_timer = 0.06
+                self.boss_state = "STAGGER"
+                self.boss_state_timer = 0.65
+                self.parry_counter_timer = 1.4
+                if self.has_energy_powers:
+                    self.player_energy = min(config.MAX_ENERGY, self.player_energy + 20.0)
+                self.cross_flares.append(((self.px, 135.0 + self.py, self.pz), config.GOLD_BRIGHT, 0.28, 0.28))
+                self.particle_sys.spawn_sword_sparks(self.px, 135.0 + self.py, self.pz, config.GOLD_BRIGHT)
+                self.floating_texts.append(FloatingText3D(self.px, 185.0 + self.py, self.pz, 45.0, "PARRY! COUNTER READY!", config.GOLD_BRIGHT, 1.0, 1.0))
                 return
-            self.player_hp = max(0.0, self.player_hp - raw_damage)
-            self._spawn_burst_3d(self.px, 120.0 + self.py, self.pz, config.CRIMSON, 26)
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 45.0, f"SLAM -{int(raw_damage)}!", config.CRIMSON, 1.1, 1.1)
-            )
-            return
-
-        if is_guarding:
-            reduced = raw_damage * (1.0 - config.GUARD_DAMAGE_REDUCTION)
-            self.player_hp = max(0.0, self.player_hp - reduced)
-            self.player_energy = min(config.MAX_ENERGY, self.player_energy + config.ENERGY_PER_BLOCK)
+            chip = dmg * config.SWORD_CHIP_RATIO if sword else 0.0
+            self.player_hp = max(0.0, self.player_hp - chip)
+            self.p_vx += nx * 150.0
+            self.p_vz += nz * 150.0
+            self.shake_intensity = max(self.shake_intensity, 10.0 if sword else 6.0)
+            self.hitstop_timer = max(self.hitstop_timer, 0.025)
             self.sound.play("guard_block")
-            self._spawn_burst_3d(self.px, 140.0 + self.py, self.pz, config.CYAN, 14)
-            msg = "BLOCKED! (0 DMG)" if reduced <= 0.01 else f"GUARDED -{int(round(reduced))}"
-            self.floating_texts.append(
-                FloatingText3D(self.px, 180.0 + self.py, self.pz, 40.0, msg, config.CYAN, 0.9, 0.9)
-            )
+            if sword:
+                self.cross_flares.append(((self.px, 135.0 + self.py, self.pz), config.GOLD_BRIGHT, 0.25, 0.25))
+                self.particle_sys.spawn_sword_sparks(self.px, 135.0 + self.py, self.pz, config.GOLD_BRIGHT)
         else:
-            self.player_hp = max(0.0, self.player_hp - raw_damage)
+            self.player_hp = max(0.0, self.player_hp - dmg)
+            self.p_vx += nx * 300.0
+            self.p_vz += nz * 300.0
+            self.shake_intensity = max(self.shake_intensity, 18.0)
+            self.hitstop_timer = max(self.hitstop_timer, 0.045)
+            self.damage_flash_timer = 0.22
+            self.camera.trigger_impact_swing(side=random.choice((-1, 1)))
+            self.particle_sys.spawn_hit_impact(self.px, 135.0 + self.py, self.pz, config.CRIMSON)
             self.sound.play("punch_heavy")
-            self.shake_intensity = max(self.shake_intensity, 9.0)
-            self._spawn_burst_3d(self.px, 130.0 + self.py, self.pz, config.CRIMSON, 18)
-            self.floating_texts.append(
-                FloatingText3D(self.px, 175.0 + self.py, self.pz, 40.0, f"-{int(raw_damage)}", config.CRIMSON, 0.9, 0.9)
-            )
 
     def _update_visuals_only(self, dt: float) -> None:
         diff = self.wheel_target_deg - self.wheel_angle_deg
-        if abs(diff) > 0.1:
-            self.wheel_angle_deg += diff * min(1.0, dt * 10.0)
-        else:
-            self.wheel_angle_deg = self.wheel_target_deg
+        self.wheel_angle_deg += diff * (1.0 - math.exp(-7.5 * dt)) if abs(diff) > 0.05 else diff
+        if self.adapter.wheel_frozen_timer <= 0.0:
+            self.wheel_idle_deg = (self.wheel_idle_deg + 8.0 * dt) % 360.0
+        self.wheel_flash_timer = max(0.0, self.wheel_flash_timer - dt)
+        self.adapt_banner_timer = max(0.0, self.adapt_banner_timer - dt)
+        self.active_combo_timer = max(0.0, self.active_combo_timer - dt)
+        self.shake_intensity = max(0.0, self.shake_intensity - config.SCREEN_SHAKE_DECAY * dt)
+        self.invert_flash_timer = max(0.0, self.invert_flash_timer - dt)
+        self.damage_flash_timer = max(0.0, self.damage_flash_timer - dt)
+        self.camera.update_cinematics(dt)
+        self._update_boss_pose_smoothing(dt)
+        self.particle_sys.update(dt)
 
-        if self.wheel_flash_timer > 0.0:
-            self.wheel_flash_timer = max(0.0, self.wheel_flash_timer - dt)
-        if self.arena_pulse_timer > 0.0:
-            self.arena_pulse_timer = max(0.0, self.arena_pulse_timer - dt)
-        if self.adapt_banner_timer > 0.0:
-            self.adapt_banner_timer = max(0.0, self.adapt_banner_timer - dt)
-        if self.active_combo_timer > 0.0:
-            self.active_combo_timer = max(0.0, self.active_combo_timer - dt)
-        if self.shake_intensity > 0.0:
-            self.shake_intensity = max(0.0, self.shake_intensity - config.SCREEN_SHAKE_DECAY * dt)
+        self.shockwaves = [sw for sw in self.shockwaves if (setattr(sw, "life", sw.life - dt) or True) and sw.life > 0.0]
+        self.impact_bursts = [ib for ib in self.impact_bursts if (setattr(ib, "life", ib.life - dt) or True) and ib.life > 0.0]
+        self.floating_texts = [ft for ft in self.floating_texts if (setattr(ft, "life", ft.life - dt) or True) and ft.life > 0.0]
+        self.floor_scars = [sc for sc in self.floor_scars if (setattr(sc, "life", sc.life - dt) or True) and sc.life > 0.0]
+        self.cross_flares = [(p, c, l - dt, m) for p, c, l, m in self.cross_flares if l - dt > 0.0]
 
-        # Ambient embers
-        for e in self.embers:
-            e.y += e.vy * dt
-            e.x += math.sin(self.elapsed * 1.4 + e.drift_phase) * 14.0 * dt
-            if e.y > 380.0:
-                e.y = 8.0
-                e.x = random.uniform(-760.0, 760.0)
-                e.z = random.uniform(-760.0, 760.0)
+    def _update_boss_pose_smoothing(self, dt: float) -> None:
+        sx = math.sin(self.elapsed * 4.8) * 10.0
+        sy = math.cos(self.elapsed * 5.6) * 7.0
+        t_rec = -24.0 if self.boss_state == "STAGGER" else (32.0 if self.boss_state in ("STRIKE", "PARRY_COUNTER") else 0.0)
+        tl_el: Vec3 = (-60.0 + sx, 152.0 + sy, 20.0)
+        tl_wr: Vec3 = (-26.0 + sx, 162.0 + sy, 58.0) if self.adapter.predicted_move else (-44.0 + sx, 134.0 + sy, 46.0)
+        tr_el: Vec3 = (60.0 - sx, 150.0 - sy, 18.0)
+        tr_wr: Vec3 = (46.0 - sx, 128.0 - sy, 48.0)
+        if self.boss_state == "WINDUP":
+            if self.boss_move_token == "H_L":
+                tl_el, tl_wr = (-92.0, 174.0, 6.0), (-98.0, 178.0, 32.0)
+            elif self.boss_move_token == "H_R":
+                tr_el, tr_wr = (92.0, 174.0, 6.0), (98.0, 178.0, 32.0)
+            elif self.boss_move_token == "U":
+                tl_el, tl_wr = (-56.0, 118.0, 10.0), (-42.0, 96.0, 26.0)
+            elif self.boss_strike_arm == "LEFT":
+                tl_el, tl_wr = (-66.0, 192.0, -8.0), (-52.0, 214.0, -20.0)
+            else:
+                tr_el, tr_wr = (64.0, 198.0, -4.0), (54.0, 222.0, -16.0)
+        elif self.boss_state in ("STRIKE", "PARRY_COUNTER"):
+            if self.boss_move_token == "H_L" and self.boss_state == "STRIKE":
+                tl_el, tl_wr = (-18.0, 172.0, 88.0), (24.0, 168.0, 126.0)
+            elif self.boss_move_token == "H_R" and self.boss_state == "STRIKE":
+                tr_el, tr_wr = (18.0, 172.0, 88.0), (-24.0, 168.0, 126.0)
+            elif self.boss_move_token == "U" and self.boss_state == "STRIKE":
+                tl_el, tl_wr = (-26.0, 186.0, 70.0), (-6.0, 232.0, 106.0)
+            elif self.boss_strike_arm == "LEFT" and self.boss_state == "STRIKE":
+                tl_el, tl_wr = (-34.0, 154.0, 78.0), (-10.0, 144.0, 134.0)
+            else:
+                tr_el, tr_wr = (36.0, 152.0, 76.0), (12.0, 140.0, 130.0)
+        elif self.boss_state == "OVERHEAD_TELEGRAPH":
+            tl_el, tl_wr = (-42.0, 242.0, 12.0), (-22.0, 282.0, 28.0)
+            tr_el, tr_wr = (42.0, 245.0, 12.0), (22.0, 285.0, 28.0)
+        elif self.boss_state == "OVERHEAD_SLAM":
+            tl_el, tl_wr = (-24.0, 112.0, 82.0), (-12.0, 38.0, 132.0)
+            tr_el, tr_wr = (24.0, 110.0, 82.0), (12.0, 35.0, 135.0)
+        adapt_prog, player_mult = self._get_boss_adapt_speed()
+        arm_rate = 14.0 + (28.0 * min(1.3, player_mult) - 14.0) * adapt_prog
+        k = 1.0 - math.exp(-arm_rate * dt)
+        self._boss_recoil += (t_rec - self._boss_recoil) * k
+        self._boss_l_el = tuple(c + (t - c) * k for c, t in zip(self._boss_l_el, tl_el))  # type: ignore
+        self._boss_l_wr = tuple(c + (t - c) * k for c, t in zip(self._boss_l_wr, tl_wr))  # type: ignore
+        self._boss_r_el = tuple(c + (t - c) * k for c, t in zip(self._boss_r_el, tr_el))  # type: ignore
+        self._boss_r_wr = tuple(c + (t - c) * k for c, t in zip(self._boss_r_wr, tr_wr))  # type: ignore
 
-        # Shockwaves
-        alive_sw: List[Shockwave3D] = []
-        for sw in self.shockwaves:
-            sw.life -= dt
-            if sw.life > 0.0:
-                alive_sw.append(sw)
-        self.shockwaves = alive_sw
+    def _local_to_world(self, ox: float, oy: float, oz: float, yaw: float, lx: float, ly: float, lz: float) -> Vec3:
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        return (ox + lx * cy + lz * sy, oy + ly, oz - lx * sy + lz * cy)
 
-        # Afterimages
-        alive_ai: List[Afterimage3D] = []
-        for ai in self.afterimages:
-            ai.life -= dt
-            if ai.life > 0.0:
-                alive_ai.append(ai)
-        self.afterimages = alive_ai
-
-        # Particles
-        alive_p: List[Particle3D] = []
-        for p in self.particles:
-            p.life -= dt
-            if p.life > 0.0:
-                p.x += p.vx * dt
-                p.y += p.vy * dt
-                p.z += p.vz * dt
-                p.vy -= 520.0 * dt
-                if p.y < 2.0:
-                    p.y = 2.0
-                    p.vy *= -0.45
-                alive_p.append(p)
-        self.particles = alive_p
-
-        alive_t: List[FloatingText3D] = []
-        for ft in self.floating_texts:
-            ft.life -= dt
-            if ft.life > 0.0:
-                ft.y += ft.vy * dt
-                alive_t.append(ft)
-        self.floating_texts = alive_t
-
-    def _spawn_burst_3d(
-        self, x: float, y: float, z: float, color: Tuple[int, int, int], count: int
-    ) -> None:
-        for _ in range(count):
-            theta = random.uniform(0.0, math.tau)
-            phi = random.uniform(-0.4, 1.1)
-            spd = random.uniform(140.0, 420.0)
-            life = random.uniform(0.25, 0.55)
-            self.particles.append(
-                Particle3D(
-                    x=x,
-                    y=y,
-                    z=z,
-                    vx=math.cos(theta) * math.cos(phi) * spd,
-                    vy=math.sin(phi) * spd + 80.0,
-                    vz=math.sin(theta) * math.cos(phi) * spd,
-                    color=color,
-                    radius=random.uniform(3.5, 7.0),
-                    life=life,
-                    max_life=life,
-                )
-            )
-
-    # ------------------------------------------------------------------
-    # 3D Scene Rendering
-    # ------------------------------------------------------------------
     def _render(self, snapshot: PoseSnapshot) -> None:
         if self.shake_intensity > 0.2:
             self.camera.shake_x = random.uniform(-self.shake_intensity, self.shake_intensity)
@@ -1343,109 +1414,261 @@ class MahoragaArena3DGame:
         self.camera.update_basis()
         self.dq.clear()
 
-        self.screen.fill(config.BG_COLOR)
-        self._queue_3d_arena()
-        self._queue_3d_bags()
-        if self.sandbox_mode != "TARGET RANGE":
-            self._queue_3d_boss()
-        self._queue_3d_player(snapshot)
-        self._queue_3d_fx()
+        if self.invert_flash_timer > 0.0:
+            bg = (242, 242, 248) if int(self.invert_flash_timer * 60) % 2 == 0 else (10, 10, 14)
+        elif self.domain_timer > 0.0:
+            bg = (4, 4, 10)
+        else:
+            bg = config.BG_COLOR
+        self.screen.fill(bg)
 
-        self.dq.flush(self.screen)
-        self._draw_hud(snapshot)
-
-        if self.match_over is not None:
-            self._draw_match_over_overlay()
-
-        pygame.display.flip()
-
-    def _queue_3d_arena(self) -> None:
         lim = config.WORLD_HALF_SIZE
-        step = config.GRID_STEP_3D
-        border_col = self.arena_pulse_color if self.arena_pulse_timer > 0.0 else config.CYAN_DIM
-
-        # 1. Main 3D Floor Cyber-Grid
+        lvl_grid, lvl_edge = config.LEVEL_THEMES[min(self.level_idx, len(config.LEVEL_THEMES) - 1)]
+        pulse_col = self.arena_pulse_color if self.arena_pulse_timer > 0.0 else lvl_edge
+        grid_col = (120, 45, 195) if self.domain_timer > 0.0 else lvl_grid
+        edge_col = (175, 70, 245) if self.domain_timer > 0.0 else pulse_col
         v = -lim
         while v <= lim + 1.0:
             is_edge = abs(abs(v) - lim) < 1.0
-            col = border_col if is_edge else config.GRID_COLOR
-            w = 4.0 if is_edge else 1.5
-            self.dq.add_line((v, 0.0, -lim), (v, 0.0, lim), col, w)
-            self.dq.add_line((-lim, 0.0, v), (lim, 0.0, v), col, w)
-            v += step
+            col = edge_col if is_edge else grid_col
+            self.dq.add_line((v, 0.0, -lim), (v, 0.0, lim), col, 4.0 if is_edge else 1.5)
+            self.dq.add_line((-lim, 0.0, v), (lim, 0.0, v), col, 4.0 if is_edge else 1.5)
+            v += config.GRID_STEP_3D
 
-        # 2. Center Dojo Circle
-        self.dq.add_floor_ring((0.0, 1.0, 0.0), 210.0, border_col, 32, 2.5)
-        self.dq.add_floor_ring((0.0, 1.0, 0.0), 110.0, config.GRID_COLOR, 24, 1.5)
+        # Center Dojo Circles & Persistent Floor Scars
+        ring_col = config.CRIMSON if self.domain_timer > 0.0 else (config.GOLD if self.awakened_mode else lvl_edge)
+        self.dq.add_floor_ring((0.0, 1.0, 0.0), 210.0, ring_col, segments=32, world_width=3.5)
+        self.dq.add_floor_ring((0.0, 1.0, 0.0), 110.0, grid_col, segments=24, world_width=2.0)
+        for sc in self.floor_scars:
+            sa = int(155 * max(0.05, sc.life / sc.max_life))
+            fx_s, fz_s = math.sin(sc.yaw) * sc.radius, math.cos(sc.yaw) * sc.radius
+            rx_s, rz_s = math.cos(sc.yaw) * sc.radius * 0.55, -math.sin(sc.yaw) * sc.radius * 0.55
+            self.dq.add_alpha_line((sc.x - fx_s, 1.2, sc.z - fz_s), (sc.x + fx_s, 1.2, sc.z + fz_s), sc.color, 4.0, alpha=sa)
+            self.dq.add_alpha_line((sc.x - rx_s, 1.2, sc.z - rz_s), (sc.x + rx_s, 1.2, sc.z + rz_s), sc.color, 3.0, alpha=sa)
+            self.dq.add_floor_ring((sc.x, 1.2, sc.z), sc.radius * 0.65, sc.color, segments=16, world_width=2.0)
 
-        # 3. Glowing 3D Ring Ropes connecting the 4 corner pillars
+        # 3-Tier Glowing Ring Ropes & 4 Corner Pillars + Vertical Light Beams
         corners = [(-lim, -lim), (lim, -lim), (lim, lim), (-lim, lim)]
-        for rope_y, rope_col in ((62.0, config.CYAN_DIM), (118.0, config.CRIMSON_DARK), (174.0, border_col)):
-            for i in range(4):
-                x1, z1 = corners[i]
-                x2, z2 = corners[(i + 1) % 4]
-                self.dq.add_line((x1, rope_y, z1), (x2, rope_y, z2), rope_col, 2.5)
+        rope_col = config.CRIMSON if self.domain_timer > 0.0 else config.CYAN_DIM
+        for ry in (62.0, 118.0, 174.0):
+            for idx in range(4):
+                c1, c2 = corners[idx], corners[(idx + 1) % 4]
+                self.dq.add_alpha_line((c1[0], ry, c1[1]), (c2[0], ry, c2[1]), rope_col, 2.5, alpha=145)
+        for cx_p, cz_p in corners:
+            self.dq.add_box((cx_p, 115.0, cz_p), (22.0, 230.0, 22.0), (16, 22, 34), config.CYAN_DIM)
+            self.dq.add_glow_line((cx_p, 230.0, cz_p), (cx_p, 480.0, cz_p), config.CRIMSON if self.domain_timer > 0.0 else config.CYAN, world_width=10.0, alpha=70)
 
-        # 4. 4 Corner Pillars with Vertical Light Beams
-        for sx, sz in corners:
-            self.dq.add_box((sx, 140.0, sz), (28.0, 280.0, 28.0), (22, 28, 42), border_col)
-            self.dq.add_line((sx, 280.0, sz), (sx, 540.0, sz), config.CYAN, 2.5)
-
-        # 5. 4 Cardinal Torii-Style Cyber Shrine Gates outside perimeter
-        gate_dist = lim + 115.0
-        for gx, gz, along_x in ((0.0, gate_dist, True), (0.0, -gate_dist, True), (gate_dist, 0.0, False), (-gate_dist, 0.0, False)):
-            span = 110.0
+        # Torii Gates (with Gold Crossbeams & Domain Expansion rising glow)
+        torii_y_off = 0.0
+        if self.domain_timer > 0.0:
+            torii_y_off = -290.0 * (1.0 - min(1.0, (config.DOMAIN_DURATION - self.domain_timer) / 0.70))
+        gd = lim + 115.0
+        for gx, gz, along_x in ((0.0, gd, True), (0.0, -gd, True), (gd, 0.0, False), (-gd, 0.0, False)):
+            sp = 110.0
+            top_y, beam_y, bot_y = 270.0 + torii_y_off, 280.0 + torii_y_off, max(0.0, torii_y_off)
+            sub_y = 225.0 + torii_y_off
             if along_x:
-                p_l, p_r = (gx - span, 0.0, gz), (gx + span, 0.0, gz)
-                t_l, t_r = (gx - span, 270.0, gz), (gx + span, 270.0, gz)
-                b_l, b_r = (gx - span * 1.22, 280.0, gz), (gx + span * 1.22, 280.0, gz)
+                p_l, p_r = (gx - sp, bot_y, gz), (gx + sp, bot_y, gz)
+                t_l, t_r = (gx - sp, top_y, gz), (gx + sp, top_y, gz)
+                b_l, b_r = (gx - sp * 1.24, beam_y, gz), (gx + sp * 1.24, beam_y, gz)
+                s_l, s_r = (gx - sp * 1.08, sub_y, gz), (gx + sp * 1.08, sub_y, gz)
             else:
-                p_l, p_r = (gx, 0.0, gz - span), (gx, 0.0, gz + span)
-                t_l, t_r = (gx, 270.0, gz - span), (gx, 270.0, gz + span)
-                b_l, b_r = (gx, 280.0, gz - span * 1.22), (gx, 280.0, gz + span * 1.22)
-            self.dq.add_line(p_l, t_l, config.CRIMSON_DARK, 10.0)
-            self.dq.add_line(p_r, t_r, config.CRIMSON_DARK, 10.0)
-            self.dq.add_line(b_l, b_r, config.CRIMSON, 12.0)
-            self.dq.add_line((t_l[0], 225.0, t_l[2]), (t_r[0], 225.0, t_r[2]), config.GOLD, 6.0)
+                p_l, p_r = (gx, bot_y, gz - sp), (gx, bot_y, gz + sp)
+                t_l, t_r = (gx, top_y, gz - sp), (gx, top_y, gz + sp)
+                b_l, b_r = (gx, beam_y, gz - sp * 1.24), (gx, beam_y, gz + sp * 1.24)
+                s_l, s_r = (gx, sub_y, gz - sp * 1.08), (gx, sub_y, gz + sp * 1.08)
+            if top_y > 5.0:
+                self.dq.add_line(p_l, t_l, config.CRIMSON_DARK, 10.0)
+                self.dq.add_line(p_r, t_r, config.CRIMSON_DARK, 10.0)
+                self.dq.add_line(b_l, b_r, config.CRIMSON, 12.0)
+                self.dq.add_line(s_l, s_r, config.GOLD, 5.0)
+                if self.domain_timer > 0.0:
+                    self.dq.add_glow_line(b_l, b_r, config.CRIMSON, world_width=24.0, alpha=110)
 
-        # 6. Floating Outer Monoliths
-        for idx, (mx, mz) in enumerate(((-920.0, -420.0), (920.0, -420.0), (-920.0, 420.0), (920.0, 420.0))):
-            bob_y = 210.0 + math.sin(self.elapsed * 1.5 + idx) * 24.0
-            self.dq.add_box((mx, bob_y, mz), (42.0, 150.0, 42.0), (18, 22, 34), config.VIOLET)
+        # Expanding Translucent Cyan Geodesic Dome (#32E6FF, alpha=75) over 0.8s
+        if self.domain_dome_timer > 0.0:
+            dome_prog = 1.0 - (self.domain_dome_timer / 0.80)
+            dome_r = 55.0 + 360.0 * dome_prog
+            self.dq.add_geodesic_dome((self.px, 0.0, self.pz), dome_r, color=(50, 230, 255), alpha=75)
 
-        # 7. Ambient Drifting Embers
-        for e in self.embers:
-            self.dq.add_sphere((e.x, e.y, e.z), 3.2, e.color)
+        # 4 Floating Outer Monoliths
+        for idx, (mx, mz) in enumerate(((-lim - 150.0, -lim - 150.0), (lim + 150.0, -lim - 150.0), (lim + 150.0, lim + 150.0), (-lim - 150.0, lim + 150.0))):
+            bob_y = 185.0 + math.sin(self.elapsed * 1.6 + idx * 1.5) * 18.0
+            self.dq.add_box((mx, bob_y, mz), (38.0, 140.0, 38.0), (14, 18, 30), config.VIOLET if self.domain_timer > 0.0 else config.CYAN_DIM)
 
-    def _queue_3d_bags(self) -> None:
+        # Ambient Drifting Embers
+        for em in self.embers:
+            ex = em.x + math.sin(self.elapsed * 1.5 + em.drift_phase) * 18.0
+            self.dq.add_alpha_sphere((ex, em.y, em.z), 3.2, em.color, alpha=115)
+
+        # 3D Heavy Bags (Target Range)
         for bag in self.bags:
-            base = (bag.x, 0.0, bag.z)
-            top = (bag.x + bag.sway_x * 0.45, 185.0, bag.z + bag.sway_z * 0.45)
-            col = config.GOLD_BRIGHT if bag.flash_timer > 0.0 else config.ORANGE
-            self.dq.add_floor_ring(base, 36.0, config.GRAY, 16, 2.0)
-            self.dq.add_line((bag.x, 220.0, bag.z), top, config.GRAY, 3.0)
-            self.dq.add_line(top, (bag.x + bag.sway_x * 0.25, 65.0, bag.z + bag.sway_z * 0.25), col, 34.0, min_px=6)
-            self.dq.add_sphere(top, 18.0, col, config.WHITE, 2)
+            anchor = (bag.x, 260.0, bag.z)
+            top_pt = (bag.x + bag.sway_x * 0.4, 210.0, bag.z + bag.sway_z * 0.4)
+            bot_pt = (bag.x + bag.sway_x, 90.0, bag.z + bag.sway_z)
+            self.dq.add_line(anchor, top_pt, config.GRAY, 3.0)
+            b_col = config.GOLD if bag.flash_timer > 0.0 else (28, 34, 48)
+            self.dq.add_tapered_capsule(top_pt, bot_pt, 26.0, 28.0, b_col, config.CYAN, 2)
+            self.dq.add_text((bag.x + bag.sway_x, 232.0, bag.z + bag.sway_z), f"HITS: {bag.hits}", self.font_xs, config.CYAN)
 
-    def _local_to_world(
-        self, ox: float, oy: float, oz: float, yaw: float, lx: float, ly: float, lz: float
-    ) -> Vec3:
-        cy = math.cos(yaw)
-        sy = math.sin(yaw)
-        wx = ox + lx * cy + lz * sy
-        wy = oy + ly
-        wz = oz - lx * sy + lz * cy
-        return (wx, wy, wz)
+        self._queue_player(snapshot)
+        if self.sandbox_mode != "TARGET RANGE":
+            self._queue_boss()
 
-    def _queue_3d_player(self, snapshot: PoseSnapshot) -> None:
+        for proj in self.projectiles:
+            if proj.is_purple:
+                p_pos = (proj.x, proj.y, proj.z)
+                fx_p, fz_p = math.sin(proj.yaw), math.cos(proj.yaw)
+                tail_pos = (proj.x - fx_p * 180.0, proj.y, proj.z - fz_p * 180.0)
+                self.dq.add_glow_line(tail_pos, p_pos, (160, 32, 240), world_width=46.0, alpha=130)
+                self.dq.add_glow_sphere(p_pos, proj.radius * 1.15, (160, 32, 240), alpha=150)
+                self.dq.add_sphere(p_pos, proj.radius * 0.65, (15, 5, 25), (160, 32, 240), 3)
+            else:
+                self.dq.add_crescent_slash((proj.x, proj.y, proj.z), proj.yaw, radius=proj.radius * 1.35, color_core=(230, 255, 255), color_edge=proj.color)
+
+        for pos, col, life, max_l in self.cross_flares:
+            self.dq.add_cross_slash_flare(pos, col, size_px=68.0, intensity=max(0.1, life / max_l))
+        for sw in self.shockwaves:
+            r_cur = max(10.0, sw.max_radius * (1.0 - sw.life / sw.max_life))
+            for i in range(24):
+                a1, a2 = i * (math.tau / 24), (i + 1) * (math.tau / 24)
+                self.dq.add_glow_line((sw.x + math.cos(a1) * r_cur, sw.y, sw.z + math.sin(a1) * r_cur), (sw.x + math.cos(a2) * r_cur, sw.y, sw.z + math.sin(a2) * r_cur), sw.color, 10.0, int(110 * (sw.life / sw.max_life)))
+        for ib in self.impact_bursts:
+            core_c = (255, 230, 234) if ib.rays == 45 else (255, 255, 255)
+            self.dq.add_impact_beams((ib.x, ib.y, ib.z), ib.color, rays=ib.rays, screen_radius=ib.radius, intensity=max(0.05, ib.life / ib.max_life), seed=ib.seed, core_color=core_c)
+        for ft in self.floating_texts:
+            self.dq.add_text((ft.x, ft.y, ft.z), ft.text, self.font_md, ft.color)
+
+        if self.domain_timer > 0.0:
+            self.dq.add_speed_lines((self.px, 125.0 + self.py, self.pz), config.CRIMSON, count=24, seed=int(self.elapsed * 20))
+        elif snapshot.purple_hold_progress > 0.08:
+            self.dq.add_speed_lines((self.px, 130.0 + self.py, self.pz), config.VIOLET, count=20, seed=int(self.elapsed * 24))
+        if self.invert_flash_timer > 0.0 and self.lightning_center is not None:
+            self.dq.add_lightning_arcs(self.lightning_center, self.lightning_color, bolt_count=7, screen_radius=320.0, seed=int(self.elapsed * 1000), core_color=self.lightning_core)
+
+        self.dq.flush(self.screen)
+        self.particle_sys.render(self.screen, self.camera)
+        self._draw_hud(snapshot)
+        if self.calibrating:
+            self._draw_calibration_overlay()
+        if self.match_over is not None:
+            self._draw_match_over_overlay()
+        pygame.display.flip()
+
+    def _queue_player(self, snapshot: PoseSnapshot) -> None:
         if not self.keyboard_mode and snapshot.pose_detected:
-            joints = self._build_3d_webcam_skeleton(snapshot)
+            lms = snapshot.landmarks
+            if self.seat_mode and "left_shoulder" in lms and "right_shoulder" in lms:
+                ax = 0.5 * (lms["left_shoulder"][0] + lms["right_shoulder"][0])
+                ay = 0.5 * (lms["left_shoulder"][1] + lms["right_shoulder"][1])
+                base_y = 152.0
+            else:
+                ax = 0.5 * (lms["left_hip"][0] + lms["right_hip"][0]) if "left_hip" in lms else 0.5
+                ay = 0.5 * (lms["left_hip"][1] + lms["right_hip"][1]) if "left_hip" in lms else 0.65
+                base_y = 85.0
+            joints = {
+                k: self._local_to_world(
+                    self.px, self.py, self.pz, self.p_yaw,
+                    (nx - ax) * 260.0, base_y - (ny - ay) * 260.0, 14.0 if "wrist" in k else 0.0,
+                )
+                for k, (nx, ny) in lms.items()
+            }
+            if self.seat_mode:
+                joints["left_hip"] = self._local_to_world(self.px, self.py, self.pz, self.p_yaw, -18.0, 88.0, 0.0)
+                joints["right_hip"] = self._local_to_world(self.px, self.py, self.pz, self.p_yaw, 18.0, 88.0, 0.0)
             is_guarding = snapshot.is_guarding
         else:
-            joints = self._build_3d_keyboard_skeleton()
+            crouch = -42.0 if self.kb_crouching else 0.0
+            sh_y = 156.0 + crouch
+            ext = math.sin(math.pi * (1.0 - self.kb_move_timer / self.kb_move_duration)) if (self.kb_active_move and self.kb_move_duration > 0) else 0.0
+            mv = self.kb_active_move
+            l_el, l_wr = (-26.0, sh_y - 24.0, 10.0), (-14.0, sh_y - 4.0, 28.0)
+            r_el, r_wr = (26.0, sh_y - 24.0, 10.0), (14.0, sh_y - 4.0, 28.0)
+            lean_fwd = 0.0
+            if mv == "L":
+                lean_fwd = 10.0 * ext
+                l_el = (-18.0, sh_y - 10.0, 28.0 * ext + 10.0)
+                l_wr = (-8.0 + 8.0 * ext, sh_y + 2.0, 30.0 + 86.0 * ext)
+            elif mv == "R":
+                lean_fwd = 12.0 * ext
+                r_el = (18.0, sh_y - 10.0, 30.0 * ext + 10.0)
+                r_wr = (8.0 - 8.0 * ext, sh_y + 2.0, 30.0 + 92.0 * ext)
+            elif mv == "H_L":
+                lean_fwd = 14.0 * ext
+                l_el = (-44.0 + 26.0 * ext, sh_y - 4.0, 12.0 + 46.0 * ext)
+                l_wr = (-42.0 + 54.0 * ext, sh_y + 6.0, 18.0 + 76.0 * ext)
+            elif mv == "H_R":
+                lean_fwd = 14.0 * ext
+                r_el = (44.0 - 26.0 * ext, sh_y - 4.0, 12.0 + 46.0 * ext)
+                r_wr = (42.0 - 54.0 * ext, sh_y + 6.0, 18.0 + 76.0 * ext)
+            elif mv == "U":
+                lean_fwd = 12.0 * ext
+                r_el = (22.0 - 8.0 * ext, sh_y - 28.0 + 22.0 * ext, 18.0 + 34.0 * ext)
+                r_wr = (10.0 - 6.0 * ext, sh_y - 22.0 + 64.0 * ext, 26.0 + 56.0 * ext)
+            elif mv == "BF":
+                lean_fwd = 22.0 * ext
+                r_el = (14.0, sh_y - 6.0, 44.0 * ext + 12.0)
+                r_wr = (4.0, sh_y + 6.0, 36.0 + 114.0 * ext)
+            if self.kb_guarding:
+                l_wr, r_wr = (-10.0, sh_y + 24.0, 26.0), (10.0, sh_y + 24.0, 26.0)
+            pts = {
+                "nose": (0.0, sh_y + 28.0, 6.0 + lean_fwd),
+                "left_shoulder": (-22.0, sh_y, lean_fwd * 0.7),
+                "right_shoulder": (22.0, sh_y, lean_fwd * 0.7),
+                "left_elbow": l_el,
+                "right_elbow": r_el,
+                "left_wrist": l_wr,
+                "right_wrist": r_wr,
+                "left_hip": (-16.0, 88.0 + crouch, 0.0),
+                "right_hip": (16.0, 88.0 + crouch, 0.0),
+            }
+            joints = {k: self._local_to_world(self.px, self.py, self.pz, self.p_yaw, *v) for k, v in pts.items()}
             is_guarding = self.kb_guarding
 
-        bones = (
+        # Mudra Pose snap when charging Hollow Purple or Domain Expansion
+        charging_purple = snapshot.purple_hold_progress > 0.04
+        charging_domain = snapshot.domain_hold_progress > 0.04
+        if (charging_purple or charging_domain) and "left_shoulder" in joints and "right_shoulder" in joints:
+            l_sh, r_sh = joints["left_shoulder"], joints["right_shoulder"]
+            chest_c = (0.5 * (l_sh[0] + r_sh[0]), 0.5 * (l_sh[1] + r_sh[1]) - 8.0, 0.5 * (l_sh[2] + r_sh[2]))
+            fwd_x, fwd_z = math.sin(self.p_yaw), math.cos(self.p_yaw)
+            rt_x, rt_z = math.cos(self.p_yaw), -math.sin(self.p_yaw)
+            if charging_purple:
+                joints["left_wrist"] = (chest_c[0] + fwd_x * 30.0 - rt_x * 6.0, chest_c[1] + 4.0, chest_c[2] + fwd_z * 30.0 - rt_z * 6.0)
+                joints["right_wrist"] = (chest_c[0] + fwd_x * 30.0 + rt_x * 6.0, chest_c[1] + 4.0, chest_c[2] + fwd_z * 30.0 + rt_z * 6.0)
+            else:
+                joints["left_wrist"] = (chest_c[0] + fwd_x * 16.0 - rt_x * 14.0, chest_c[1] + 42.0, chest_c[2] + fwd_z * 16.0 - rt_z * 14.0)
+                joints["right_wrist"] = (chest_c[0] + fwd_x * 16.0 + rt_x * 14.0, chest_c[1] + 42.0, chest_c[2] + fwd_z * 16.0 + rt_z * 14.0)
+
+        # Ensure knees and feet exist from hip anchors so legs always render
+        for side, sx in (("left", -18.0), ("right", 18.0)):
+            hk = f"{side}_hip"
+            kk = f"{side}_knee"
+            fk = f"{side}_foot"
+            hip_pt = joints.get(hk, self._local_to_world(self.px, self.py, self.pz, self.p_yaw, sx, 88.0, 0.0))
+            if kk not in joints:
+                joints[kk] = (hip_pt[0], max(42.0, hip_pt[1] * 0.52), hip_pt[2] + math.cos(self.p_yaw) * 6.0)
+            if fk not in joints:
+                joints[fk] = (hip_pt[0], max(4.0, self.py), hip_pt[2] - math.cos(self.p_yaw) * 4.0)
+
+        col_in = config.GOLD_BRIGHT if self.awakened_mode else config.CYAN
+        fill = (28, 22, 46) if self.awakened_mode else (18, 28, 42)
+        if self.dash_invuln_timer > 0.0:
+            col_in = config.WHITE
+
+        # Concentric Cyan (#00E5FF) ground rings under player + Awakened orbiting ring & 3 orbs
+        self.dq.add_floor_ring((self.px, 1.5, self.pz), 44.0, (0, 229, 255), segments=24, world_width=2.8)
+        self.dq.add_floor_ring((self.px, 1.5, self.pz), 26.0, (0, 229, 255), segments=20, world_width=1.8)
+        if self.awakened_mode:
+            self.dq.add_floor_ring((self.px, 3.0, self.pz), 58.0, config.GOLD, segments=24, world_width=3.0)
+            for oi in range(3):
+                oa = self.elapsed * 3.4 + oi * (math.tau / 3.0)
+                orb_pt = (self.px + math.cos(oa) * 46.0, self.py + 125.0 + math.sin(oa * 2.0) * 14.0, self.pz + math.sin(oa) * 46.0)
+                self.dq.add_glow_sphere(orb_pt, 10.0, config.GOLD_BRIGHT, alpha=110)
+                self.dq.add_sphere(orb_pt, 5.0, config.WHITE, config.GOLD, 1)
+
+        # Cyber-Armor Limbs (Torso, Arms, and Legs)
+        for a, b in (
             ("left_shoulder", "right_shoulder"),
             ("left_shoulder", "left_elbow"),
             ("left_elbow", "left_wrist"),
@@ -1454,410 +1677,426 @@ class MahoragaArena3DGame:
             ("left_shoulder", "left_hip"),
             ("right_shoulder", "right_hip"),
             ("left_hip", "right_hip"),
-        )
-        bone_outer = config.VIOLET if self.awakened_mode else config.CYAN_DIM
-        bone_inner = config.GOLD_BRIGHT if self.awakened_mode else config.CYAN
-        armor_fill = (28, 22, 46) if self.awakened_mode else (18, 28, 42)
-
-        # 3D Armored Cyber-Torso & Glowing Chest Reactor Core
-        if "left_shoulder" in joints and "right_shoulder" in joints and "left_hip" in joints and "right_hip" in joints:
-            lsh, rsh = joints["left_shoulder"], joints["right_shoulder"]
-            lhp, rhp = joints["left_hip"], joints["right_hip"]
-            chest_c = (
-                0.25 * (lsh[0] + rsh[0] + lhp[0] + rhp[0]),
-                0.25 * (lsh[1] + rsh[1] + lhp[1] + rhp[1]) + 8.0,
-                0.25 * (lsh[2] + rsh[2] + lhp[2] + rhp[2]),
-            )
-            self.dq.add_polygon((lsh, rsh, rhp, lhp), armor_fill, bone_inner, 2)
-            self.dq.add_sphere(chest_c, 9.0, bone_inner, config.WHITE, 1)
-            # Shoulder Pauldrons
-            self.dq.add_sphere(lsh, 10.5, armor_fill, bone_inner, 2)
-            self.dq.add_sphere(rsh, 10.5, armor_fill, bone_inner, 2)
-
-        for a, b in bones:
+            ("left_hip", "left_knee"),
+            ("left_knee", "left_foot"),
+            ("right_hip", "right_knee"),
+            ("right_knee", "right_foot"),
+        ):
             if a in joints and b in joints:
-                is_forearm = "wrist" in a or "wrist" in b
-                w_out = 10.0 if is_forearm else 7.0
-                self.dq.add_line(joints[a], joints[b], bone_outer, w_out, min_px=2)
-                self.dq.add_line(joints[a], joints[b], bone_inner, 3.5, min_px=1)
+                r1, r2 = (11.0, 8.0) if ("hip" in a and "knee" in b) or ("knee" in a) else (9.0, 7.0)
+                self.dq.add_tapered_capsule(joints[a], joints[b], r1, r2, fill, col_in, 2)
 
-        for hip_k, lx_foot in (("left_hip", -18.0), ("right_hip", 18.0)):
-            if hip_k in joints:
-                hip = joints[hip_k]
-                foot = self._local_to_world(self.px, 0.0, self.pz, self.p_yaw, lx_foot, 0.0, 0.0)
-                knee = (
-                    0.5 * (hip[0] + foot[0]),
-                    0.5 * (hip[1] + foot[1]) + 8.0,
-                    0.5 * (hip[2] + foot[2]) + 10.0,
-                )
-                self.dq.add_line(hip, knee, armor_fill, 9.0)
-                self.dq.add_line(hip, knee, bone_outer, 4.0)
-                self.dq.add_line(knee, foot, armor_fill, 8.0)
-                self.dq.add_line(knee, foot, bone_inner, 3.0)
-                self.dq.add_sphere(knee, 7.0, armor_fill, bone_inner, 2)
+        for kk in ("left_knee", "right_knee", "left_foot", "right_foot"):
+            if kk in joints:
+                self.dq.add_sphere(joints[kk], 7.0 if "knee" in kk else 6.0, fill, col_in, 2)
 
+        # Chest Armor Polygon, Glowing Reactor Core & Shoulder Pauldrons
+        if all(k in joints for k in ("left_shoulder", "right_shoulder", "left_hip", "right_hip")):
+            ls, rs, lh, rh = joints["left_shoulder"], joints["right_shoulder"], joints["left_hip"], joints["right_hip"]
+            self.dq.add_polygon((ls, rs, rh, lh), (14, 22, 36), col_in, 2)
+            core = (0.5 * (ls[0] + rs[0]), 0.65 * ls[1] + 0.35 * lh[1], 0.5 * (ls[2] + rs[2]))
+            self.dq.add_glow_sphere(core, 14.0, col_in, alpha=130)
+            self.dq.add_sphere(core, 6.5, config.WHITE, col_in, 2)
+            self.dq.add_sphere(ls, 11.5, fill, col_in, 2)
+            self.dq.add_sphere(rs, 11.5, fill, col_in, 2)
+
+        # Layered Cyber-Helmet & Glowing Visor
         if "nose" in joints:
-            nx, ny, nz = joints["nose"]
-            # Layered Cyber-Helmet & Glowing Visor
-            self.dq.add_sphere((nx, ny + 3.0, nz), 17.5, armor_fill, bone_inner, 2)
-            v_l = self._local_to_world(nx, ny + 2.0, nz, self.p_yaw, -11.0, 0.0, 13.0)
-            v_r = self._local_to_world(nx, ny + 2.0, nz, self.p_yaw, 11.0, 0.0, 13.0)
-            self.dq.add_line(v_l, v_r, config.WHITE if self.awakened_mode else config.CYAN, 4.5)
+            hd = joints["nose"]
+            self.dq.add_sphere(hd, 16.0, fill, col_in, 2)
+            self.dq.add_line((hd[0] - 9.0, hd[1] + 2.0, hd[2] + 8.0), (hd[0] + 9.0, hd[1] + 2.0, hd[2] + 8.0), col_in, 4.5)
 
-        for name, pt in joints.items():
-            if name in ("nose", "left_shoulder", "right_shoulder"):
-                continue
-            if "wrist" in name:
-                # Glowing Boxing Gauntlets
-                self.dq.add_sphere(pt, 10.5, bone_outer, config.GOLD_BRIGHT if self.awakened_mode else config.WHITE, 2)
+        # Layered Magenta-Violet (#C832FF) Cursed Aura Silhouette, Wrist Spheres & Forward Tendrils
+        if self.awakened_mode or charging_purple or charging_domain:
+            aura_col = (200, 50, 255)
+            for a, b in (("left_shoulder", "left_elbow"), ("left_elbow", "left_wrist"), ("right_shoulder", "right_elbow"), ("right_elbow", "right_wrist"), ("left_shoulder", "left_hip"), ("right_shoulder", "right_hip")):
+                if a in joints and b in joints:
+                    self.dq.add_glow_line(joints[a], joints[b], aura_col, world_width=18.0, alpha=52)
+            for wk in ("left_wrist", "right_wrist"):
+                if wk in joints:
+                    w_pt = joints[wk]
+                    self.dq.add_glow_sphere(w_pt, 16.0, aura_col, alpha=125)
+                    self.dq.add_sphere(w_pt, 7.0, (245, 225, 255), aura_col, 2)
+                    if charging_purple or charging_domain:
+                        self.dq.add_tendril_arc(w_pt, (self.bx, 145.0, self.bz), color=aura_col, seed=int(self.elapsed * 25) + (1 if wk == "left_wrist" else 7))
+        if (charging_purple or charging_domain) and "left_wrist" in joints and "right_wrist" in joints:
+            lw, rw = joints["left_wrist"], joints["right_wrist"]
+            mc = (0.5 * (lw[0] + rw[0]), 0.5 * (lw[1] + rw[1]), 0.5 * (lw[2] + rw[2]))
+            if charging_purple:
+                prog = min(1.0, snapshot.purple_hold_progress)
+                orbit_r = max(4.0, 46.0 * (1.0 - prog))
+                ang = self.elapsed * 9.0
+                blue_pt = (mc[0] + math.cos(ang) * orbit_r, mc[1] + math.sin(ang) * orbit_r * 0.6, mc[2] + math.sin(ang) * orbit_r * 0.4)
+                red_pt = (mc[0] - math.cos(ang) * orbit_r, mc[1] - math.sin(ang) * orbit_r * 0.6, mc[2] - math.sin(ang) * orbit_r * 0.4)
+                # Lapse Blue (#1482FF) & Crimson Red (#FF1E3C) spiralling into Pitch-Black Singularity (#0F0519) rimmed in Electric Violet (#A020F0)
+                self.dq.add_glow_sphere(blue_pt, 18.0, (20, 130, 255), alpha=170)
+                self.dq.add_sphere(blue_pt, 8.0, (230, 255, 255), (20, 130, 255), 2)
+                self.dq.add_glow_sphere(red_pt, 18.0, (255, 30, 60), alpha=170)
+                self.dq.add_sphere(red_pt, 8.0, (255, 220, 225), (255, 30, 60), 2)
+                if prog > 0.55:
+                    sing_r = 22.0 * prog
+                    self.dq.add_glow_sphere(mc, sing_r * 1.45, (160, 32, 240), alpha=175)
+                    self.dq.add_sphere(mc, sing_r * 0.75, (15, 5, 25), (160, 32, 240), 3)
+                self.dq.add_floor_ring((self.px, 2.0, self.pz), 70.0 + 30.0 * prog, (160, 32, 240), segments=28, world_width=3.5)
             else:
-                self.dq.add_sphere(pt, 5.5, config.WHITE)
+                prog = min(1.0, snapshot.domain_hold_progress)
+                self.dq.add_glow_sphere(mc, 22.0, config.CRIMSON, alpha=160)
+                self.dq.add_floor_ring((self.px, 2.0, self.pz), 85.0 * prog + 35.0, config.CRIMSON, segments=28, world_width=4.0)
 
-        self.dq.add_floor_ring((self.px, 1.0, self.pz), 42.0, config.CYAN if is_guarding else (config.VIOLET if self.awakened_mode else config.CYAN_DIM), 18, 2.5)
-
-        if self.awakened_mode:
-            # Orbiting 3D Awakened Power Ring & Aura
-            ring_y = self.py + 125.0 + math.sin(self.elapsed * 4.0) * 12.0
-            self.dq.add_floor_ring((self.px, ring_y, self.pz), 58.0, config.VIOLET, 16, 2.5)
-            orb_ang = self.elapsed * 4.5
-            for k in range(3):
-                oa = orb_ang + k * (math.tau / 3.0)
-                self.dq.add_sphere(
-                    (self.px + math.cos(oa) * 58.0, ring_y, self.pz + math.sin(oa) * 58.0),
-                    6.5,
-                    config.GOLD_BRIGHT,
-                )
-
+        is_striking = bool(self.kb_active_move or self.webcam_punch_anim)
+        for wk in ("left_wrist", "right_wrist"):
+            if wk in joints:
+                self.dq.add_sphere(joints[wk], 10.0, col_in, config.WHITE, 2)
+                if is_striking:
+                    self.wrist_trails[wk].append(joints[wk])
+                    pts_t = list(self.wrist_trails[wk])
+                    self.particle_sys.spawn_cursed_flame(*joints[wk])
+                    # Yuji/Yuta fluid upward-licking blue/cyan cursed flame ribbons (#0F50FF outer, #00F0FF mid, #E6FFFF core)
+                    for idx in range(1, len(pts_t)):
+                        frac = idx / max(1, len(pts_t) - 1)
+                        p0 = (pts_t[idx - 1][0], pts_t[idx - 1][1] + (len(pts_t) - idx) * 3.5, pts_t[idx - 1][2])
+                        p1 = (pts_t[idx][0], pts_t[idx][1] + (len(pts_t) - idx - 1) * 2.5, pts_t[idx][2])
+                        self.dq.add_glow_line(p0, p1, (15, 80, 255), world_width=5.5 * frac + 1.5, alpha=int(48 * frac))
+                        self.dq.add_glow_line(p0, p1, (0, 240, 255), world_width=3.2 * frac + 1.0, alpha=int(75 * frac))
+                        self.dq.add_alpha_line(p0, p1, (230, 255, 255), world_width=1.4 * frac + 0.6, alpha=int(115 * frac))
+                else:
+                    self.wrist_trails[wk].clear()
         if is_guarding:
-            shield_c = self._local_to_world(self.px, self.py + 135.0, self.pz, self.p_yaw, 0.0, 0.0, 40.0)
-            self.dq.add_sphere(shield_c, 32.0, (0, 110, 150), config.WHITE, 2)
-            self.dq.add_text((self.px, self.py + 215.0, self.pz), "GUARD (100%)", self.font_xs, config.CYAN)
+            shield_pt = self._local_to_world(self.px, self.py + 135.0, self.pz, self.p_yaw, 0.0, 0.0, 40.0)
+            self.dq.add_sphere(shield_pt, 32.0, (0, 110, 150), config.WHITE, 2)
+            self.dq.add_text((shield_pt[0], shield_pt[1] + 44.0, shield_pt[2]), "GUARD (100%)", self.font_xs, config.CYAN)
 
-    def _build_3d_webcam_skeleton(self, snapshot: PoseSnapshot) -> Dict[str, Vec3]:
-        lms = snapshot.landmarks
-        if "left_hip" in lms and "right_hip" in lms:
-            ax = 0.5 * (lms["left_hip"][0] + lms["right_hip"][0])
-            ay = 0.5 * (lms["left_hip"][1] + lms["right_hip"][1])
-        else:
-            ax = 0.5 * (lms["left_shoulder"][0] + lms["right_shoulder"][0])
-            ay = 0.5 * (lms["left_shoulder"][1] + lms["right_shoulder"][1]) + 0.25
+    def _queue_boss(self) -> None:
+        if self.calibrating:
+            # Training dummy in calibration phase
+            self.dq.add_floor_ring((self.bx, 1.5, self.bz), 44.0, config.CYAN_DIM, segments=20, world_width=2.5)
+            self.dq.add_tapered_capsule((self.bx, 0.0, self.bz), (self.bx, 185.0, self.bz), 24.0, 16.0, (24, 38, 56), config.CYAN, 2)
+            self.dq.add_sphere((self.bx, 202.0, self.bz), 18.0, (24, 38, 56), config.CYAN, 2)
+            self.dq.add_text((self.bx, 238.0, self.bz), "TRAINING DUMMY", self.font_xs, config.CYAN)
+            return
 
-        scale = 260.0
-        punch = self.webcam_punch_anim
-        ext = math.sin(math.pi * (self.webcam_punch_timer / 0.22)) if self.webcam_punch_timer > 0.0 else 0.0
-        mapped: Dict[str, Vec3] = {}
-        for name, (nx, ny) in lms.items():
-            lx = (nx - ax) * scale
-            ly = 85.0 - (ny - ay) * scale
-            lz = 14.0 if "wrist" in name else 0.0
-            if punch == "L" and "left_wrist" in name:
-                lz += 76.0 * ext
-            elif punch == "R" and "right_wrist" in name:
-                lz += 76.0 * ext
-            elif punch in ("H_L", "H_R") and "wrist" in name:
-                lz += 58.0 * ext
-            elif punch == "U" and "wrist" in name:
-                lz += 44.0 * ext
-                ly += 35.0 * ext
-            mapped[name] = self._local_to_world(self.px, self.py, self.pz, self.p_yaw, lx, ly, lz)
-        return mapped
-
-    def _build_3d_keyboard_skeleton(self) -> Dict[str, Vec3]:
-        crouch_dy = -42.0 if self.kb_crouching else 0.0
-        bob = math.sin(self.elapsed * 5.0) * 3.5
-        hip_y = 88.0 + crouch_dy
-        sh_y = hip_y + 68.0 + bob
-        nose_y = sh_y + 28.0
-
-        # Smooth strike curve (0 -> 1 -> 0)
-        ext = 0.0
-        if self.kb_active_move is not None and self.kb_move_duration > 0.0:
-            prog = 1.0 - (self.kb_move_timer / self.kb_move_duration)
-            ext = math.sin(math.pi * max(0.0, min(1.0, prog)))
-
-        l_el = (-26.0, sh_y - 24.0, 10.0)
-        r_el = (26.0, sh_y - 24.0, 10.0)
-        l_wr = (-14.0, sh_y - 4.0, 28.0)
-        r_wr = (14.0, sh_y - 4.0, 28.0)
-
-        if self.kb_guarding:
-            l_wr = (-10.0, nose_y - 4.0, 26.0)
-            r_wr = (10.0, nose_y - 4.0, 26.0)
-        elif self.kb_active_move == "L":
-            l_el = (-26.0 + 14.0 * ext, sh_y - 24.0 * (1.0 - ext), 10.0 + 36.0 * ext)
-            l_wr = (-14.0 + 10.0 * ext, sh_y - 4.0 + 8.0 * ext, 28.0 + 72.0 * ext)
-        elif self.kb_active_move == "R":
-            r_el = (26.0 - 14.0 * ext, sh_y - 24.0 * (1.0 - ext), 10.0 + 36.0 * ext)
-            r_wr = (14.0 - 10.0 * ext, sh_y - 4.0 + 8.0 * ext, 28.0 + 72.0 * ext)
-        elif self.kb_active_move == "H_L":
-            l_el = (-26.0 - 12.0 * ext, sh_y - 24.0 * (1.0 - ext), 10.0 + 32.0 * ext)
-            l_wr = (-14.0 + 34.0 * ext, sh_y + 6.0 * ext, 28.0 + 52.0 * ext)
-        elif self.kb_active_move == "H_R":
-            r_el = (26.0 + 12.0 * ext, sh_y - 24.0 * (1.0 - ext), 10.0 + 32.0 * ext)
-            r_wr = (14.0 - 34.0 * ext, sh_y + 6.0 * ext, 28.0 + 52.0 * ext)
-        elif self.kb_active_move == "U":
-            r_el = (26.0 - 10.0 * ext, sh_y - 10.0, 10.0 + 24.0 * ext)
-            r_wr = (14.0 - 8.0 * ext, sh_y + 66.0 * ext, 28.0 + 34.0 * ext)
-
-        local_pts = {
-            "nose": (0.0, nose_y, 6.0),
-            "left_shoulder": (-22.0, sh_y, 0.0),
-            "right_shoulder": (22.0, sh_y, 0.0),
-            "left_elbow": l_el,
-            "right_elbow": r_el,
-            "left_wrist": l_wr,
-            "right_wrist": r_wr,
-            "left_hip": (-16.0, hip_y, 0.0),
-            "right_hip": (16.0, hip_y, 0.0),
-        }
-        return {
-            k: self._local_to_world(self.px, self.py, self.pz, self.p_yaw, lx, ly, lz)
-            for k, (lx, ly, lz) in local_pts.items()
-        }
-
-    def _queue_3d_boss(self) -> None:
         bob = math.sin(self.elapsed * 3.2) * 4.5
-        recoil = -22.0 if self.boss_state == "STAGGER" else (32.0 if self.boss_state in ("STRIKE", "PARRY_COUNTER") else 0.0)
 
         def bpt(lx: float, ly: float, lz: float) -> Vec3:
-            return self._local_to_world(self.bx, self.by, self.bz, self.b_yaw, lx, ly + bob, lz + recoil)
+            return self._local_to_world(self.bx, self.by, self.bz, self.b_yaw, lx, ly + bob, lz + self._boss_recoil)
 
-        self.dq.add_floor_ring((self.bx, 1.0, self.bz), 62.0, config.CRIMSON_DARK, 22, 3.0)
+        ivory = (255, 225, 225) if self.boss_state == "STAGGER" else (235, 232, 224)
+        contour = (160, 45, 55) if self.boss_state == "STAGGER" else (65, 58, 72)
 
+        # Concentric Crimson (#FF2A4B) ground rings under Mahoraga + Phase 2 Enrage Aura
+        self.dq.add_floor_ring((self.bx, 1.5, self.bz), 64.0, (255, 42, 75), segments=28, world_width=3.0)
+        self.dq.add_floor_ring((self.bx, 1.5, self.bz), 38.0, (255, 42, 75), segments=22, world_width=2.0)
+        if self.boss_enraged:
+            self.dq.add_floor_ring((self.bx, 2.0, self.bz), 82.0 + math.sin(self.elapsed * 6.0) * 6.0, config.GOLD_BRIGHT, segments=28, world_width=3.0)
+            self.dq.add_glow_line(bpt(0.0, 100.0, 0.0), bpt(0.0, 225.0, 0.0), (255, 90, 40), world_width=36.0, alpha=65)
         if self.boss_state == "OVERHEAD_TELEGRAPH":
-            prog = 1.0 - (self.boss_state_timer / config.OVERHEAD_SLAM_TELEGRAPH)
-            self.dq.add_floor_ring((self.px, 3.0, self.pz), 85.0, config.CRIMSON, 24, 4.0)
-            self.dq.add_floor_ring((self.px, 3.0, self.pz), 85.0 * prog, config.GOLD_BRIGHT, 24, 3.0)
-            self.dq.add_text((self.px, 220.0, self.pz), "UNBLOCKABLE! CROUCH!", self.font_sm, config.GOLD_BRIGHT)
+            self.dq.add_floor_ring((self.px, 2.5, self.pz), 115.0, config.CRIMSON, segments=32, world_width=5.5)
+            self.dq.add_floor_ring((self.px, 2.5, self.pz), 68.0, config.GOLD_BRIGHT, segments=24, world_width=3.5)
+            self.dq.add_text((self.px, 12.0, self.pz), "DANGER ZONE: DUCK!", self.font_sm, config.CRIMSON)
+        elif self.boss_state == "WINDUP" and self.boss_attack_type == "WORLD_SLASH":
+            self.dq.add_floor_ring((self.px, 2.5, self.pz), 130.0, config.CRIMSON, segments=32, world_width=5.0)
+            self.dq.add_text((self.px, 12.0, self.pz), "WORLD SLASH: DODGE!", self.font_sm, config.CRIMSON)
 
-        # Armored Legs & Waist Tassets
-        self.dq.add_line(bpt(-22.0, 95.0, 0.0), bpt(-30.0, 0.0, 0.0), config.CRIMSON_DARK, 14.0)
-        self.dq.add_line(bpt(22.0, 95.0, 0.0), bpt(30.0, 0.0, 0.0), config.CRIMSON_DARK, 14.0)
-        self.dq.add_line(bpt(-22.0, 95.0, 0.0), bpt(-30.0, 0.0, 0.0), config.CRIMSON, 4.0)
-        self.dq.add_line(bpt(22.0, 95.0, 0.0), bpt(30.0, 0.0, 0.0), config.CRIMSON, 4.0)
-        self.dq.add_box(bpt(0.0, 148.0, 0.0), (78.0, 102.0, 42.0), (32, 16, 26), config.CRIMSON)
-        self.dq.add_box(bpt(0.0, 165.0, 22.0), (54.0, 42.0, 12.0), config.CRIMSON_DARK, config.GOLD)
+        # Mahoraga Legs (Alabaster muscular legs)
+        for sx in (-22.0, 22.0):
+            hip = bpt(sx, 98.0, 0.0)
+            knee = bpt(sx * 1.15, 50.0, 10.0)
+            foot = (self.bx + sx * math.cos(self.b_yaw), max(4.0, self.by), self.bz - sx * math.sin(self.b_yaw))
+            self.dq.add_tapered_capsule(hip, knee, 16.0, 12.0, ivory, contour, 2)
+            self.dq.add_tapered_capsule(knee, foot, 12.0, 9.0, ivory, contour, 2)
+            self.dq.add_sphere(knee, 11.0, ivory, contour, 2)
+            self.dq.add_sphere(foot, 9.0, ivory, contour, 2)
 
-        # Spiked Shoulder Pauldrons
-        self.dq.add_sphere(bpt(-44.0, 188.0, 0.0), 17.0, config.CRIMSON_DARK, config.CRIMSON, 2)
-        self.dq.add_sphere(bpt(44.0, 188.0, 0.0), 17.0, config.CRIMSON_DARK, config.CRIMSON, 2)
+        # Muscular V-Taper Torso + Pectoral/Ab Muscle Contours + Trailing Spinal Crest
+        self.dq.add_polygon((bpt(-54.0, 198.0, 4.0), bpt(54.0, 198.0, 4.0), bpt(26.0, 98.0, 2.0), bpt(-26.0, 98.0, 2.0)), ivory, contour, 2)
+        self.dq.add_line(bpt(-44.0, 178.0, 8.0), bpt(0.0, 168.0, 10.0), contour, 2.5)
+        self.dq.add_line(bpt(44.0, 178.0, 8.0), bpt(0.0, 168.0, 10.0), contour, 2.5)
+        self.dq.add_line(bpt(0.0, 186.0, 9.0), bpt(0.0, 108.0, 6.0), contour, 2.5)
+        for ay in (152.0, 134.0, 116.0):
+            self.dq.add_line(bpt(-18.0, ay, 8.0), bpt(18.0, ay, 8.0), contour, 2.0)
+        # Trailing Spinal Crest
+        for sy_c, sz_c in ((204.0, -14.0), (186.0, -20.0), (168.0, -24.0), (148.0, -22.0)):
+            self.dq.add_polygon((bpt(-5.0, sy_c + 8.0, -6.0), bpt(5.0, sy_c + 8.0, -6.0), bpt(0.0, sy_c - 6.0, sz_c)), ivory, contour, 2)
 
-        # Horned & 4-Winged Head Silhouette with Glowing Golden Eyes
-        self.dq.add_sphere(bpt(0.0, 218.0, 4.0), 23.0, (24, 16, 28), config.CRIMSON, 2)
-        self.dq.add_line(bpt(-10.0, 222.0, 18.0), bpt(-4.0, 222.0, 22.0), config.GOLD_BRIGHT, 4.0)
-        self.dq.add_line(bpt(10.0, 222.0, 18.0), bpt(4.0, 222.0, 22.0), config.GOLD_BRIGHT, 4.0)
-        self.dq.add_line(bpt(-14.0, 222.0, 8.0), bpt(-64.0, 250.0, -10.0), config.WHITE, 7.0)
-        self.dq.add_line(bpt(14.0, 222.0, 8.0), bpt(64.0, 250.0, -10.0), config.WHITE, 7.0)
-        self.dq.add_line(bpt(-14.0, 212.0, 6.0), bpt(-50.0, 218.0, -14.0), config.CRIMSON, 5.0)
-        self.dq.add_line(bpt(14.0, 212.0, 6.0), bpt(50.0, 218.0, -14.0), config.CRIMSON, 5.0)
+        # Head + 4 Curved White Head-Wings (2 upper + 2 lower)
+        self.dq.add_sphere(bpt(0.0, 222.0, 4.0), 21.0, ivory, contour, 2)
+        # Upper wings
+        self.dq.add_polygon((bpt(-14.0, 228.0, 8.0), bpt(-72.0, 264.0, -10.0), bpt(-38.0, 236.0, -4.0)), ivory, contour, 2)
+        self.dq.add_polygon((bpt(14.0, 228.0, 8.0), bpt(72.0, 264.0, -10.0), bpt(38.0, 236.0, -4.0)), ivory, contour, 2)
+        # Lower wings
+        self.dq.add_polygon((bpt(-16.0, 216.0, 6.0), bpt(-62.0, 228.0, -14.0), bpt(-32.0, 210.0, -6.0)), ivory, contour, 2)
+        self.dq.add_polygon((bpt(16.0, 216.0, 6.0), bpt(62.0, 228.0, -14.0), bpt(32.0, 210.0, -6.0)), ivory, contour, 2)
 
-        r_arm_target = bpt(52.0, 130.0, 45.0)
-        if self.boss_state == "WINDUP":
-            r_arm_target = bpt(58.0, 195.0, -10.0)
-        elif self.boss_state in ("STRIKE", "PARRY_COUNTER"):
-            r_arm_target = bpt(12.0, 140.0, 120.0)
-        elif self.boss_state == "OVERHEAD_TELEGRAPH":
-            r_arm_target = bpt(22.0, 275.0, 30.0)
-        elif self.boss_state == "OVERHEAD_SLAM":
-            r_arm_target = bpt(10.0, 35.0, 130.0)
+        # Muscular Shoulders & Smooth Articulated Arms
+        l_sh, r_sh = bpt(-54.0, 190.0, 0.0), bpt(54.0, 190.0, 0.0)
+        self.dq.add_sphere(l_sh, 16.0, ivory, contour, 2)
+        self.dq.add_sphere(r_sh, 16.0, ivory, contour, 2)
+        l_el, l_wr = bpt(*self._boss_l_el), bpt(*self._boss_l_wr)
+        r_el, r_wr = bpt(*self._boss_r_el), bpt(*self._boss_r_wr)
+        self.dq.add_tapered_capsule(l_sh, l_el, 13.0, 9.5, ivory, contour, 2)
+        self.dq.add_tapered_capsule(l_el, l_wr, 9.5, 7.5, ivory, contour, 2)
+        self.dq.add_tapered_capsule(r_sh, r_el, 13.0, 10.0, ivory, contour, 2)
+        self.dq.add_tapered_capsule(r_el, r_wr, 10.0, 8.0, ivory, contour, 2)
 
-        self.dq.add_line(bpt(-40.0, 180.0, 0.0), bpt(-52.0, 125.0, 35.0), config.CRIMSON, 11.0)
-        self.dq.add_line(bpt(40.0, 180.0, 0.0), r_arm_target, config.CRIMSON, 12.0)
-        self.dq.add_sphere(r_arm_target, 11.0, config.GOLD)
-
-        self._queue_3d_wheel(bpt(0.0, 255.0, -34.0))
-
-        if self.adapter.predicted_move is not None:
-            self.dq.add_sphere(bpt(0.0, 150.0, 68.0), 34.0, (90, 65, 15), config.GOLD_BRIGHT, 3)
-            label = config.MOVE_NAMES.get(self.adapter.predicted_move, self.adapter.predicted_move)
-            self.dq.add_text(bpt(0.0, 200.0, 68.0), f"PARRY: {label}", self.font_xs, config.GOLD_BRIGHT)
-
-    def _queue_3d_wheel(self, center: Vec3) -> None:
-        radius = 48.0
-        col = config.GOLD_BRIGHT if self.wheel_flash_timer > 0.0 else config.GOLD
-        base_rad = math.radians(self.wheel_angle_deg)
-        rim_pts: List[Vec3] = []
-        for i in range(config.WHEEL_SPOKES):
-            ang = base_rad + i * (math.tau / config.WHEEL_SPOKES)
-            lx = math.cos(ang) * radius
-            ly = math.sin(ang) * radius
-            rim_pt = self._local_to_world(center[0], center[1], center[2], self.b_yaw, lx, ly, 0.0)
-            tip_pt = self._local_to_world(center[0], center[1], center[2], self.b_yaw, lx * 1.24, ly * 1.24, 0.0)
-            rim_pts.append(rim_pt)
-            self.dq.add_line(center, tip_pt, col, 4.0)
-            self.dq.add_sphere(tip_pt, 5.5, col)
-
-        for i in range(config.WHEEL_SPOKES):
-            self.dq.add_line(rim_pts[i], rim_pts[(i + 1) % config.WHEEL_SPOKES], col, 4.5)
-        self.dq.add_sphere(center, 11.0, config.BG_COLOR, col, 2)
-
-    def _queue_3d_fx(self) -> None:
-        if self.domain_timer > 0.0:
-            dcx, dcz = self.domain_center
-            r = config.DOMAIN_RADIUS
-            self.dq.add_floor_ring((dcx, 3.0, dcz), r, config.VIOLET, 36, 4.0)
-            self.dq.add_floor_ring((dcx, 120.0, dcz), r * 0.92, config.CRIMSON_DARK, 32, 2.5)
-            self.dq.add_floor_ring((dcx, 240.0, dcz), r * 0.68, config.VIOLET, 24, 2.5)
-            for i in range(8):
-                ang = i * (math.tau / 8.0) + self.elapsed * 0.35
-                p_bot = (dcx + math.cos(ang) * r, 0.0, dcz + math.sin(ang) * r)
-                p_top = (dcx + math.cos(ang) * r * 0.68, 240.0, dcz + math.sin(ang) * r * 0.68)
-                self.dq.add_line(p_bot, p_top, config.VIOLET, 2.5)
-
-        for sw in self.shockwaves:
-            prog = 1.0 - (sw.life / sw.max_life)
-            self.dq.add_floor_ring((sw.x, sw.y, sw.z), max(10.0, sw.max_radius * prog), sw.color, 28, 4.5)
-
-        for proj in self.projectiles:
-            if proj.is_purple:
-                self.dq.add_sphere((proj.x, proj.y, proj.z), proj.radius, config.VIOLET, config.WHITE, 3)
-                self.dq.add_sphere((proj.x, proj.y, proj.z), proj.radius * 0.55, config.CRIMSON)
-                self.dq.add_floor_ring((proj.x, 4.0, proj.z), proj.radius, config.VIOLET, 18, 2.5)
-            else:
-                p_l = self._local_to_world(proj.x, proj.y, proj.z, proj.yaw, -42.0, -8.0, -14.0)
-                p_c = self._local_to_world(proj.x, proj.y, proj.z, proj.yaw, 0.0, 0.0, 22.0)
-                p_r = self._local_to_world(proj.x, proj.y, proj.z, proj.yaw, 42.0, 8.0, -14.0)
-                self.dq.add_line(p_l, p_c, proj.color, 9.0)
-                self.dq.add_line(p_c, p_r, proj.color, 9.0)
-                self.dq.add_sphere(p_c, 9.0, config.WHITE)
-
-        for ai in self.afterimages:
-            ratio = max(0.15, ai.life / ai.max_life)
-            self.dq.add_sphere((ai.x, ai.y, ai.z), ai.radius * ratio, ai.color)
-
-        for p in self.particles:
-            ratio = max(0.15, p.life / p.max_life)
-            self.dq.add_sphere((p.x, p.y, p.z), p.radius * ratio, p.color)
-
-        for ft in self.floating_texts:
-            self.dq.add_text((ft.x, ft.y, ft.z), ft.text, self.font_md, ft.color)
-
-    def _get_combo_hints(self) -> str:
-        tokens = tuple(tok for _, tok in self.combo_buffer)
-        if not tokens:
-            return "NEXT: L->R->H_R | L->R->U | R->L->H_L"
-        matches: List[str] = []
-        for seq, info in config.COMBOS.items():
-            if len(tokens) == 1 and seq[0] == tokens[0]:
-                matches.append(f"{seq[1]}->{seq[2]} ({info['name']})")
-            elif len(tokens) == 2 and seq[:2] == tokens:
-                matches.append(f"{seq[2]} ({info['name']})")
-        return "NEXT: " + (" | ".join(matches[:2]) if matches else "FREEFLOW")
-
-    # ------------------------------------------------------------------
-    # 2D Overlay HUD & Telemetry
-    # ------------------------------------------------------------------
-    def _draw_hud(self, snapshot: PoseSnapshot) -> None:
-        self._draw_health_bar(36, 24, 420, 24, self.player_hp, config.PLAYER_MAX_HP, config.CYAN, f"SHADOWBOXER | HITS: {self.total_hits}")
-        energy_label = (
-            "CURSED ENERGY [B:50 | G:35 | SHIFT:20]"
-            if self.has_energy_powers
-            else f"PURE HANDS ({self.total_hits}/{config.UNLOCK_ENERGY_HITS} HITS TO UNLOCK POWERS)"
+        # Sword of Extermination (Right Forearm Blade Polygon + Alpha Energy Aura)
+        dx, dy, dz = r_wr[0] - r_el[0], r_wr[1] - r_el[1], r_wr[2] - r_el[2]
+        dl = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+        ux, uy, uz = dx / dl, dy / dl, dz / dl
+        tip = (r_wr[0] + ux * 98.0, r_wr[1] + uy * 98.0, r_wr[2] + uz * 98.0)
+        mid_b = (r_wr[0] + ux * 42.0, r_wr[1] + uy * 42.0, r_wr[2] + uz * 42.0)
+        perp_x, perp_z = -uz * 8.5, ux * 8.5
+        self.dq.add_polygon(
+            (
+                (r_wr[0] + perp_x, r_wr[1], r_wr[2] + perp_z),
+                (mid_b[0] + perp_x * 1.3, mid_b[1] + 5.0, mid_b[2] + perp_z * 1.3),
+                tip,
+                (mid_b[0] - perp_x * 1.3, mid_b[1] - 5.0, mid_b[2] - perp_z * 1.3),
+                (r_wr[0] - perp_x, r_wr[1], r_wr[2] - perp_z),
+            ),
+            (250, 248, 232),
+            config.GOLD_BRIGHT,
+            2,
         )
-        self._draw_health_bar(36, 52, 340, 14, self.player_energy, config.MAX_ENERGY, config.VIOLET if self.has_energy_powers else config.GRAY, energy_label)
+        self.dq.add_glow_line(r_wr, tip, config.GOLD_BRIGHT, world_width=16.0, alpha=135)
+        if self.boss_state in ("STRIKE", "PARRY_COUNTER") and (self.boss_attack_type in ("GOLD", "WORLD_SLASH") or self.boss_strike_arm == "RIGHT"):
+            self.dq.add_crescent_slash(r_wr, self.b_yaw, radius=115.0, tilt_rad=0.4, color_core=(255, 255, 255), color_edge=(255, 215, 0))
 
-        if self.sandbox_mode != "TARGET RANGE":
-            boss_max = self.level_cfg["boss_hp"]
-            self._draw_health_bar(
-                config.WIDTH - 456, 24, 420, 24, self.boss_hp, boss_max, config.CRIMSON, f"MAHORAGA — {self.level_cfg['name']}"
+        # Color-Coded Telegraph Glow & Overhead Callout
+        if self.boss_state == "WINDUP":
+            arm_pt = l_wr if self.boss_strike_arm == "LEFT" else r_wr
+            if self.boss_attack_type == "GOLD":
+                self.dq.add_glow_sphere(arm_pt, 32.0, config.GOLD_BRIGHT, alpha=175)
+                self.dq.add_text((arm_pt[0], arm_pt[1] + 34.0, arm_pt[2]), "GOLD BLADE: DODGE/PARRY", self.font_xs, config.GOLD_BRIGHT)
+            elif self.boss_attack_type == "BLUE":
+                self.dq.add_glow_sphere(arm_pt, 32.0, config.CYAN, alpha=175)
+                self.dq.add_text((arm_pt[0], arm_pt[1] + 34.0, arm_pt[2]), "BLUE SPARK: PARRY!", self.font_xs, config.CYAN)
+            elif self.boss_attack_type == "WORLD_SLASH":
+                self.dq.add_glow_sphere(arm_pt, 38.0, config.CRIMSON, alpha=190)
+                self.dq.add_text((arm_pt[0], arm_pt[1] + 38.0, arm_pt[2]), "WORLD SLASH!", self.font_xs, config.CRIMSON)
+        elif self.boss_state == "OVERHEAD_TELEGRAPH":
+            self.dq.add_glow_sphere(bpt(0.0, 278.0, 20.0), 40.0, config.CRIMSON, alpha=180)
+            self.dq.add_text(bpt(0.0, 315.0, 20.0), "OVERHEAD SLAM: DUCK!", self.font_sm, config.CRIMSON)
+
+        # Parry Shield when N-Gram AI predicts next move
+        if self.adapter.predicted_move and self.boss_state in ("IDLE", "PARRY_COUNTER"):
+            shield_pt = bpt(-24.0, 160.0, 56.0)
+            self.dq.add_alpha_sphere(shield_pt, 22.0, config.GOLD_BRIGHT, alpha=110, outline_alpha=210)
+            self.dq.add_text((shield_pt[0], shield_pt[1] + 30.0, shield_pt[2]), f"PARRY: {self.adapter.predicted_move}", self.font_xs, config.GOLD_BRIGHT)
+
+        # Translucent 8-Spoked Wheel + Subtle Golden Halo
+        wc = bpt(0.0, 255.0, -34.0)
+        br = math.radians(self.wheel_angle_deg + self.wheel_idle_deg)
+        w_alpha = 205 if self.wheel_flash_timer > 0 else 135
+        if self.wheel_flash_timer > 0:
+            self.dq.add_glow_sphere(wc, 28.0, config.GOLD_BRIGHT, alpha=105)
+        else:
+            self.dq.add_glow_sphere(wc, 18.0, config.GOLD, alpha=32)
+        rims = [
+            self._local_to_world(
+                wc[0], wc[1], wc[2], self.b_yaw,
+                math.cos(br + i * math.tau / 8) * 48.0,
+                math.sin(br + i * math.tau / 8) * 48.0,
+                0.0,
             )
+            for i in range(8)
+        ]
+        for i in range(8):
+            self.dq.add_alpha_line(wc, rims[i], config.GOLD, 4.5, alpha=w_alpha)
+            self.dq.add_alpha_line(rims[i], rims[(i + 1) % 8], config.GOLD, 5.0, alpha=w_alpha)
+            self.dq.add_alpha_sphere(rims[i], 6.0, config.GOLD, alpha=w_alpha + 15)
 
-        mode_str = "KB [TAB]" if self.keyboard_mode else "CAM [TAB]"
-        cam_name = self.CAM_PRESETS[self.cam_preset_idx][0]
-        ai_str = "ACTIVE" if self.boss_aggressive else "PASSIVE"
-        pwr_tag = " | AWAKENED [X]" if self.awakened_mode else " | BASE [X]"
-        top_info = f"{self.sandbox_mode} [M]{pwr_tag} | {mode_str} | CAM:{cam_name} [V] | AI:{ai_str} [3]"
-        m_surf = self.font_xs.render(top_info, True, config.GREEN if not self.keyboard_mode else config.ORANGE)
-        self.screen.blit(m_surf, (config.WIDTH // 2 - m_surf.get_width() // 2, 6))
+    def _draw_hud(self, snapshot: PoseSnapshot) -> None:
+        if self.damage_flash_timer > 0.0:
+            da = int(125 * min(1.0, self.damage_flash_timer / 0.25))
+            vig = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
+            pygame.draw.rect(vig, (220, 20, 40, da), (0, 0, config.WIDTH, config.HEIGHT), 18)
+            self.screen.blit(vig, (0, 0))
+        self._draw_bar(36, 24, 420, 24, self.player_hp, config.PLAYER_MAX_HP, config.CYAN, f"SHADOWBOXER | HITS: {self.total_hits}")
+        en_col = config.GOLD_BRIGHT if self.player_energy >= config.MAX_ENERGY else config.VIOLET
+        en_lbl = "OVERDRIVE READY! (PURPLE / DOMAIN)" if self.player_energy >= config.MAX_ENERGY else "CURSED ENERGY"
+        self._draw_bar(36, 52, 340, 16, self.player_energy, config.MAX_ENERGY, en_col, en_lbl)
+        stam_col = (50, 220, 150) if self.player_stamina >= 25.0 else config.ORANGE
+        self._draw_bar(36, 72, 260, 12, self.player_stamina, config.STAMINA_MAX, stam_col, "STAMINA")
 
-        if self.adapt_banner_timer > 0.0 and self.adapt_banner_text:
-            b_surf = self.font_md.render(self.adapt_banner_text, True, config.GOLD_BRIGHT)
-            bx = config.WIDTH // 2 - b_surf.get_width() // 2
-            pygame.draw.rect(self.screen, (35, 25, 10), (bx - 16, 72, b_surf.get_width() + 32, 36), border_radius=6)
-            pygame.draw.rect(self.screen, config.GOLD, (bx - 16, 72, b_surf.get_width() + 32, 36), 2, border_radius=6)
-            self.screen.blit(b_surf, (bx, 79))
+        # Center Mode & Camera Preset pill
+        cam_name = self.CAM_PRESETS[self.cam_preset_idx][0] if hasattr(self, "cam_preset_idx") else "3RD PERSON"
+        mode_lbl = f"{self.sandbox_mode} (WAVE {self.endless_wave})" if self.sandbox_mode == "ENDLESS SURVIVAL" else self.sandbox_mode
+        mode_txt = self.font_xs.render(f"{mode_lbl} | {'KB' if self.keyboard_mode else 'WEBCAM'} | {cam_name}", True, config.CYAN)
+        self.screen.blit(mode_txt, (config.WIDTH // 2 - mode_txt.get_width() // 2, 24))
 
-        if self.active_combo_timer > 0.0 and self.active_combo_banner:
-            c_surf = self.font_lg.render(self.active_combo_banner, True, self.active_combo_color)
-            self.screen.blit(c_surf, (config.WIDTH // 2 - c_surf.get_width() // 2, 118))
+        self._draw_bar(config.WIDTH - 456, 24, 420, 24, self.boss_hp, self.level_cfg["boss_hp"], config.CRIMSON, f"MAHORAGA — {self.level_cfg['name']}")
 
-        # Telemetry Panel (bottom-left)
-        panel_w, panel_h = 560, 178
-        panel_x, panel_y = 18, config.HEIGHT - panel_h - 14
-        panel_surf = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
-        panel_surf.fill(config.DARK_PANEL)
-        self.screen.blit(panel_surf, (panel_x, panel_y))
-        pygame.draw.rect(self.screen, config.CYAN_DIM, (panel_x, panel_y, panel_w, panel_h), 1, border_radius=6)
+        # Wheel Spins & Adaptation Shield Badges under Boss HP bar
+        wx = config.WIDTH - 456
+        wy = 54
+        w_txt = f"WHEEL {self.adapter.wheel_spins}/8"
+        if self.adapter.total_adaptation:
+            w_txt += "  [TOTAL ADAPTATION!]"
+        self.screen.blit(self.font_xs.render(w_txt, True, config.CRIMSON if self.adapter.total_adaptation else config.GOLD_BRIGHT), (wx, wy))
 
-        feed_x, feed_y = panel_x + 10, panel_y + 9
+        sx = wx + 175
+        for key, short in (("L", "L"), ("R", "R"), ("H_L", "HL"), ("H_R", "HR"), ("U", "UP")):
+            res = self.adapter.move_resistance.get(key, 0.0)
+            pct = int(round(res * 100))
+            badge_col = config.CRIMSON if res >= 0.75 else (config.GOLD if res >= 0.45 else config.CYAN_DIM)
+            rect = pygame.Rect(sx, wy - 1, 48, 20)
+            pygame.draw.rect(self.screen, (18, 22, 34), rect, border_radius=4)
+            pygame.draw.rect(self.screen, badge_col, rect, 1, border_radius=4)
+            b_s = self.font_xs.render(f"{short}:{pct}%", True, badge_col)
+            self.screen.blit(b_s, (sx + 3, wy + 1))
+            sx += 52
+
+        # Stacked Top-Screen Banners (38px spacing)
+        by = 82
+        if self.sandbox_mode == "TARGET RANGE":
+            d_name, d_seq = self.DRILLS[self.drill_idx]
+            d_lbl = f"DRILL: {d_name}  [{self.drill_step}/{len(d_seq)}]  (DONE: {self.drills_completed})"
+            ds = self.font_sm.render(d_lbl, True, config.CYAN)
+            self.screen.blit(ds, (config.WIDTH // 2 - ds.get_width() // 2, by))
+            by += 38
+        if self.parry_counter_timer > 0.0:
+            ps = self.font_sm.render("COUNTER WINDOW READY! (1.6x DMG)", True, config.GOLD_BRIGHT)
+            self.screen.blit(ps, (config.WIDTH // 2 - ps.get_width() // 2, by))
+            by += 38
+        if self.adapt_banner_timer > 0 and self.adapt_banner_text:
+            s = self.font_sm.render(self.adapt_banner_text, True, config.GOLD_BRIGHT)
+            self.screen.blit(s, (config.WIDTH // 2 - s.get_width() // 2, by))
+            by += 38
+        if self.active_combo_timer > 0 and self.active_combo_banner:
+            s = self.font_md.render(self.active_combo_banner, True, self.active_combo_color)
+            self.screen.blit(s, (config.WIDTH // 2 - s.get_width() // 2, by))
+
+        # Mini Webcam Feed (Bottom-Left) + Slip/Duck Form Indicator
         if snapshot.mini_frame_rgb is not None and snapshot.camera_available:
             surf = pygame.surfarray.make_surface(np.swapaxes(snapshot.mini_frame_rgb, 0, 1))
-            self.screen.blit(surf, (feed_x, feed_y))
-        else:
-            pygame.draw.rect(self.screen, (20, 24, 34), (feed_x, feed_y, 240, 160))
-            msg = "KEYBOARD SANDBOX" if self.keyboard_mode else "NO WEBCAM"
-            self.screen.blit(self.font_xs.render(msg, True, config.ORANGE), (feed_x + 52, feed_y + 72))
-        pygame.draw.rect(self.screen, config.GRAY, (feed_x, feed_y, 240, 160), 1)
+            mw, mh = surf.get_size()
+            mx, my = 28, config.HEIGHT - mh - 42
+            self.screen.blit(surf, (mx, my))
+            slipping = abs(self.player_lean_x) >= 0.35
+            ducking = snapshot.is_crouching or self.kb_crouching
+            cam_b_col = (50, 235, 130) if (slipping or ducking) else config.CYAN
+            pygame.draw.rect(self.screen, cam_b_col, (mx - 2, my - 2, mw + 4, mh + 4), 3 if (slipping or ducking) else 2)
+            if slipping or ducking:
+                tag = "DUCK!" if ducking else ("SLIP R ->" if self.player_lean_x > 0 else "<- SLIP L")
+                self.screen.blit(self.font_xs.render(tag, True, (50, 235, 130)), (mx + 6, my + 6))
 
-        tx, ty = feed_x + 254, panel_y + 10
-        combo_str = " -> ".join(tok for _, tok in self.combo_buffer) or "—"
-        bias_side, bias_ratio = self.adapter.get_hand_bias()
-        pred_label = self.adapter.predicted_move or "NONE"
-        pred_pct = int(round(self.adapter.prediction_confidence * 100))
-        guard_sec = self.adapter.get_guard_window_seconds()
+        # AI Brain Debug Overlay ([H] toggle)
+        if self.show_ai_overlay:
+            px, py = 282, config.HEIGHT - 210
+            panel = pygame.Surface((400, 165), pygame.SRCALPHA)
+            panel.fill((10, 14, 24, 205))
+            self.screen.blit(panel, (px, py))
+            pygame.draw.rect(self.screen, config.GOLD, (px, py, 400, 165), 1, border_radius=6)
+            pred = self.adapter.predicted_move or "NONE"
+            conf = int(self.adapter.prediction_confidence * 100)
+            lines = [
+                (f"MAHORAGA AI BRAIN  |  N-GRAM: {pred} ({conf}%)", config.GOLD_BRIGHT),
+                (f"HAND BIAS: L={self.adapter.left_hits}  R={self.adapter.right_hits}  |  FROZEN: {self.adapter.wheel_frozen_timer:.1f}s", config.CYAN),
+                (f"CLEAVE RES: {int(self.adapter.technique_resistance.get('CLEAVE', 0)*100)}%  BLACK FLASH RES: {int(self.adapter.technique_resistance.get('BLACK_FLASH', 0)*100)}%", config.WHITE),
+            ]
+            for idx, (txt, col) in enumerate(lines):
+                self.screen.blit(self.font_xs.render(txt, True, col), (px + 12, py + 10 + idx * 22))
+            for idx, entry in enumerate(self.adapter.adaptation_log[-4:]):
+                self.screen.blit(self.font_xs.render(f"> {entry}", True, config.GRAY), (px + 12, py + 80 + idx * 19))
 
-        lines = [
-            (f"LAST MOVE : {self.last_detected_move}", config.WHITE),
-            (f"COMBO BUF : {combo_str}", config.CYAN),
-            (self._get_combo_hints(), config.GREEN),
-            (f"HAND BIAS : {bias_side} ({int(round(bias_ratio * 100))}%)", config.GOLD),
-            (f"N-GRAM AI : {pred_label} ({pred_pct}%)", config.GOLD_BRIGHT),
-            (f"GUARD WIN : {guard_sec:.1f}s / {config.ANTI_TURTLE_GUARD_LIMIT:.1f}s", config.ORANGE),
-        ]
-        for text, col in lines:
-            self.screen.blit(self.font_xs.render(text, True, col), (tx, ty))
-            ty += 20
+        # Visual Shortcut Pills (Clickable + Hotkey / Webcam Gesture Hints)
+        cleave_ok = self.has_energy_powers and self.player_energy >= config.CLEAVE_COST
+        dash_ok = self.has_energy_powers and self.player_energy >= config.DASH_COST
+        pills = (
+            (self._btn_seat_rect, f"[Z] SEAT MODE: {'ON' if self.seat_mode else 'OFF'}", (50, 235, 130) if self.seat_mode else config.CYAN_DIM),
+            (self._btn_cleave_rect, "[G] CLEAVE  (Slash / Click)", config.GOLD_BRIGHT if cleave_ok else (110, 120, 138)),
+            (self._btn_dash_rect, "[Shift] DASH (Lean / Click)", config.CYAN if dash_ok else (110, 120, 138)),
+        )
+        for rect, txt, col in pills:
+            pygame.draw.rect(self.screen, (14, 18, 30), rect, border_radius=5)
+            pygame.draw.rect(self.screen, col, rect, 1, border_radius=5)
+            ps = self.font_xs.render(txt, True, col)
+            self.screen.blit(ps, (rect.x + 8, rect.y + 4))
 
-        res_parts = [f"{t}:{int(round(v * 100))}%" for t, v in self.adapter.move_resistance.items()]
-        self.screen.blit(self.font_xs.render("RESIST: " + " ".join(res_parts), True, config.CRIMSON), (tx, ty + 4))
+        # Controls Footer
+        footer = "[TAB]Cam/KB  [Z]Seat  [WASD]Move  [J/K/L/I/U]Punch  [F]Parry  [C]Duck  [G]Cleave  [Shift]Dash  [P]Recalib  [H]AI  [M]Mode"
+        ft_s = self.font_xs.render(footer, True, (145, 155, 175))
+        self.screen.blit(ft_s, (config.WIDTH // 2 - ft_s.get_width() // 2, config.HEIGHT - 26))
 
-        ctrl1 = "[WASD]Move [SPACE]Jump [C]Crouch [F]100%Block | [J/K/L/H/U]Strikes"
-        ctrl2 = "[X]Awaken [B]BlackFlash [G]Cleave [T]Domain [Y]Purple [SHIFT]Dash"
-        s1 = self.font_xs.render(ctrl1, True, config.GRAY)
-        s2 = self.font_xs.render(ctrl2, True, config.GRAY)
-        self.screen.blit(s1, (config.WIDTH - s1.get_width() - 18, config.HEIGHT - 42))
-        self.screen.blit(s2, (config.WIDTH - s2.get_width() - 18, config.HEIGHT - 22))
+    def _draw_calibration_overlay(self) -> None:
+        w, h = 440, 195
+        x, y = config.WIDTH // 2 - w // 2, config.HEIGHT - 265
+        panel = pygame.Surface((w, h), pygame.SRCALPHA)
+        panel.fill((8, 12, 22, 215))
+        self.screen.blit(panel, (x, y))
+        pygame.draw.rect(self.screen, config.CYAN, (x, y, w, h), 2, border_radius=8)
 
-    def _draw_health_bar(
-        self,
-        x: int,
-        y: int,
-        w: int,
-        h: int,
-        hp: float,
-        max_hp: float,
-        color: Tuple[int, int, int],
-        label: str,
-    ) -> None:
-        ratio = max(0.0, min(1.0, hp / max_hp))
-        pygame.draw.rect(self.screen, (25, 28, 38), (x, y, w, h), border_radius=4)
-        pygame.draw.rect(self.screen, color, (x, y, int(w * ratio), h), border_radius=4)
-        pygame.draw.rect(self.screen, config.WHITE, (x, y, w, h), 2, border_radius=4)
-        lbl = self.font_xs.render(f"{label}  {int(math.ceil(hp))}/{int(max_hp)}", True, config.WHITE)
-        self.screen.blit(lbl, (x + 8, max(y + 1, y + (h - 14) // 2)))
+        title = self.font_sm.render(f"CALIBRATION WARM-UP  ({max(0.0, self.calibration_timer):.1f}s)", True, config.CYAN)
+        self.screen.blit(title, (x + w // 2 - title.get_width() // 2, y + 14))
+        sub = self.font_xs.render("Throw each move once against the dummy (or [ENTER] to skip)", True, config.GRAY)
+        self.screen.blit(sub, (x + w // 2 - sub.get_width() // 2, y + 46))
+
+        cx = x + 36
+        for mv in ("JAB", "HOOK", "UPPER", "GUARD"):
+            done = self.calib_done.get(mv, False)
+            col = config.GOLD_BRIGHT if done else (110, 120, 140)
+            pygame.draw.rect(self.screen, col, (cx, y + 84, 84, 44), 2, border_radius=6)
+            lbl = self.font_xs.render(mv, True, col)
+            st = self.font_xs.render("OK" if done else "---", True, col)
+            self.screen.blit(lbl, (cx + 42 - lbl.get_width() // 2, y + 90))
+            self.screen.blit(st, (cx + 42 - st.get_width() // 2, y + 108))
+            cx += 96
+
+        skip = self.font_xs.render("Press [TAB] anytime for Keyboard Mode", True, config.CYAN_DIM)
+        self.screen.blit(skip, (x + w // 2 - skip.get_width() // 2, y + 154))
 
     def _draw_match_over_overlay(self) -> None:
-        overlay = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
-        overlay.fill((8, 10, 16, 185))
-        self.screen.blit(overlay, (0, 0))
+        dim = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
+        dim.fill((6, 8, 16, 185))
+        self.screen.blit(dim, (0, 0))
 
+        w, h = 540, 390
+        x, y = config.WIDTH // 2 - w // 2, config.HEIGHT // 2 - h // 2
+        pygame.draw.rect(self.screen, (14, 18, 30), (x, y, w, h), border_radius=12)
         is_win = self.match_over == "VICTORY"
-        title = "MAHORAGA DEFEATED" if is_win else "YOU WERE ADAPTED"
-        col = config.GOLD_BRIGHT if is_win else config.CRIMSON
-        t_surf = self.font_xl.render(title, True, col)
-        sub_surf = self.font_md.render("Press [R] to Rematch or [ESC] to Quit", True, config.WHITE)
-        self.screen.blit(t_surf, (config.WIDTH // 2 - t_surf.get_width() // 2, config.HEIGHT // 2 - 50))
-        self.screen.blit(sub_surf, (config.WIDTH // 2 - sub_surf.get_width() // 2, config.HEIGHT // 2 + 25))
+        border_col = config.GOLD_BRIGHT if is_win else config.CRIMSON
+        pygame.draw.rect(self.screen, border_col, (x, y, w, h), 3, border_radius=12)
+
+        head = self.font_lg.render("VICTORY!" if is_win else "DEFEATED", True, border_col)
+        self.screen.blit(head, (x + w // 2 - head.get_width() // 2, y + 22))
+
+        if is_win:
+            score = (self.player_hp / config.PLAYER_MAX_HP) * 50 + self.black_flashes_landed * 15 + min(30, self.max_combo_count * 4) - self.fight_time * 0.2
+            rank = "S" if score >= 65 else ("A" if score >= 45 else ("B" if score >= 25 else "C"))
+        else:
+            rank = "D"
+        rank_s = self.font_md.render(f"COMBAT RANK: {rank}", True, config.CYAN)
+        self.screen.blit(rank_s, (x + w // 2 - rank_s.get_width() // 2, y + 76))
+
+        top_name, top_val = self.adapter.top_adapted_move()
+        best_r = self.leaderboard.get("best_rank", "-")
+        fast_ko = self.leaderboard.get("fastest_ko", 999.9)
+        best_wave = self.leaderboard.get("best_endless_wave", 0)
+        stats = [
+            f"Fight Time: {self.fight_time:.1f}s   (Fastest KO: {fast_ko if fast_ko < 900 else '-'}s)",
+            f"Total Hits Landed: {self.total_hits}   Max Combo: {self.max_combo_count}",
+            f"Black Flashes: {self.black_flashes_landed}   Wheel Spins: {self.adapter.wheel_spins} / 8",
+            f"#1 Adapted Move: {top_name} ({int(top_val * 100)}%)",
+            f"Personal Best Rank: {best_r}   Best Endless Wave: {best_wave}",
+        ]
+        for idx, line in enumerate(stats):
+            s = self.font_sm.render(line, True, config.WHITE)
+            self.screen.blit(s, (x + 56, y + 124 + idx * 30))
+
+        prompt = self.font_xs.render("Raise BOTH HANDS (1.5s) or press [R] for Rematch", True, config.GOLD_BRIGHT)
+        self.screen.blit(prompt, (x + w // 2 - prompt.get_width() // 2, y + 322))
+        prog = max(0.0, min(1.0, self.rematch_hold_timer / 1.5))
+        pygame.draw.rect(self.screen, (30, 34, 48), (x + 90, y + 350, w - 180, 14), border_radius=4)
+        if prog > 0.0:
+            pygame.draw.rect(self.screen, config.GOLD_BRIGHT, (x + 90, y + 350, int((w - 180) * prog), 14), border_radius=4)
+        pygame.draw.rect(self.screen, config.WHITE, (x + 90, y + 350, w - 180, 14), 1, border_radius=4)
+
+    def _draw_bar(self, x: int, y: int, w: int, h: int, val: float, max_v: float, col: Tuple[int, int, int], lbl: str) -> None:
+        ratio = max(0.0, min(1.0, val / max(1.0, max_v)))
+        pygame.draw.rect(self.screen, (25, 28, 38), (x, y, w, h), border_radius=4)
+        pygame.draw.rect(self.screen, col, (x, y, int(w * ratio), h), border_radius=4)
+        pygame.draw.rect(self.screen, config.WHITE, (x, y, w, h), 2, border_radius=4)
+        self.screen.blit(self.font_xs.render(f"{lbl}  {int(math.ceil(val))}/{int(max_v)}", True, config.WHITE), (x + 8, y + 2))
 
 
 if __name__ == "__main__":

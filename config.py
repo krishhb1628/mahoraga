@@ -32,8 +32,10 @@ PLAYER_BASE_X = 410.0
 BOSS_BASE_X = 870.0
 LEAN_MAX_OFFSET = 190.0
 LEAN_SPEED = 420.0
-HITSTOP_DURATION = 0.05  # 50ms freeze frames on combo finisher / heavy parry
+HITSTOP_DURATION = 0.06  # 60ms freeze frames on Black Flash / combo finishers
 SCREEN_SHAKE_DECAY = 32.0
+CALIBRATION_DURATION = 10.0  # 10s interactive dojo calibration intro
+GESTURE_HOLD_TIME = 0.80     # 0.8s hold for Hollow Purple / Domain Expansion
 
 # 3D Sandbox World & Camera
 WORLD_HALF_SIZE = 720.0
@@ -224,6 +226,30 @@ COMBOS = {
         "bonus_damage": 32.0,
         "color": CRIMSON,
     },
+    ("U", "U", "U"): {
+        "name": "Void Burst",
+        "bonus_damage": 34.0,
+        "color": VIOLET,
+    },
+    ("H_R", "L", "U"): {
+        "name": "Void Burst",
+        "bonus_damage": 34.0,
+        "color": VIOLET,
+    },
+}
+
+# 4-Hit Unseen Finisher (bypasses Total Adaptation)
+FOUR_HIT_COMBOS = {
+    ("L", "R", "H_L", "U"): {
+        "name": "Divergent Apex",
+        "bonus_damage": 65.0,
+        "color": GOLD_BRIGHT,
+    },
+    ("L", "R", "H_R", "U"): {
+        "name": "Cursed Apex",
+        "bonus_damage": 65.0,
+        "color": VIOLET,
+    },
 }
 
 # Mahoraga Adaptive AI
@@ -244,6 +270,26 @@ BOSS_WINDUP_TIME = 0.42           # faster strike windup
 BOSS_NORMAL_DAMAGE = 24.0
 PARRY_COUNTER_DAMAGE = 28.0
 
-# Visual Adaptation Wheel
+# Visual Adaptation Wheel & Lore Mechanics
 WHEEL_SPOKES = 8
 WHEEL_STEP_DEG = 45.0
+WHEEL_SPIN_HEAL = 15.0            # +15 HP per adaptation spin
+TOTAL_ADAPTATION_SPINS = 8        # 8/8 spins -> Total Adaptation (90% basic strike DR + World-Cutting Slash)
+TOTAL_ADAPTATION_DR = 0.90
+DOMAIN_WHEEL_FREEZE = 8.0         # Domain Expansion freezes Mahoraga's wheel for 8.0s
+BOSS_HEAVY_WINDUP = 0.65          # Fair 0.65s windup telegraph for Sword / Slam
+SWORD_REACH_MULT = 1.40           # Sword of Extermination extends right-arm reach by 40%
+SWORD_CHIP_RATIO = 0.50           # Sword pierces standard GUARD for 50% chip damage
+
+# Stamina & Level Lighting Themes
+STAMINA_MAX = 100.0
+STAMINA_PUNCH_COST = 8.0
+STAMINA_DASH_COST = 18.0
+STAMINA_REGEN = 28.0
+LEVEL_THEMES = (
+    ((22, 46, 68), (35, 130, 170)),   # Lvl 1: Cyan Dojo
+    ((58, 38, 18), (185, 115, 35)),   # Lvl 2: Amber Forge
+    ((64, 18, 28), (195, 45, 70)),    # Lvl 3: Crimson Shrine
+    ((48, 24, 78), (145, 70, 225)),   # Lvl 4: Violet Void
+    ((68, 58, 26), (235, 200, 95)),   # Lvl 5: White/Gold Awakening
+)

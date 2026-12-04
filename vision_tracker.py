@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -51,6 +51,10 @@ class PoseSnapshot:
     camera_initializing: bool
     status_message: str
     mini_frame_rgb: Optional[np.ndarray]
+    purple_hold_progress: float = 0.0
+    domain_hold_progress: float = 0.0
+    both_hands_raised: bool = False
+    landmarks_z: Dict[str, float] = field(default_factory=dict)
 
 
 def _compute_angle_deg(
@@ -113,6 +117,16 @@ class VisionTracker:
         self._left_elbow_angle = 150.0
         self._right_elbow_angle = 150.0
         self._mini_frame_rgb: Optional[np.ndarray] = None
+        self._arm_span: float = 0.25
+        self._seat_mode: bool = False
+        self._purple_hold_timer: float = 0.0
+        self._domain_hold_timer: float = 0.0
+        self._both_hands_raised: bool = False
+
+    def set_seat_mode(self, enabled: bool) -> None:
+        """Toggle seated-play sensitivity for crouch, lean, and chest framing."""
+        with self._lock:
+            self._seat_mode = bool(enabled)
 
     def start(self) -> None:
         """Start the background capture and pose inference thread."""
@@ -133,15 +147,40 @@ class VisionTracker:
             self._thread.join(timeout=1.5)
 
     def calibrate(self) -> None:
-        """Reset standing baseline to the current smoothed nose and torso center."""
+        """Reset standing/seated baseline to the current smoothed nose and torso center."""
         with self._lock:
             if "nose" in self._smoothed:
                 self._baseline_nose_y = self._smoothed["nose"][1]
+            else:
+                self._baseline_nose_y = None
             if "left_shoulder" in self._smoothed and "right_shoulder" in self._smoothed:
                 self._baseline_torso_x = 0.5 * (
                     self._smoothed["left_shoulder"][0]
                     + self._smoothed["right_shoulder"][0]
                 )
+            else:
+                self._baseline_torso_x = None
+            self._is_crouching = False
+            self._lean_x = 0.0
+            self._left_wrist_hist.clear()
+            self._right_wrist_hist.clear()
+
+    def get_baseline(self) -> Dict[str, Optional[float]]:
+        with self._lock:
+            return {
+                "baseline_nose_y": self._baseline_nose_y,
+                "baseline_torso_x": self._baseline_torso_x,
+                "arm_span": self._arm_span,
+            }
+
+    def set_baseline(self, nose_y: Optional[float], torso_x: Optional[float], arm_span: Optional[float] = None) -> None:
+        with self._lock:
+            if nose_y is not None:
+                self._baseline_nose_y = float(nose_y)
+            if torso_x is not None:
+                self._baseline_torso_x = float(torso_x)
+            if arm_span is not None and arm_span > 0.10:
+                self._arm_span = float(arm_span)
 
     def pop_moves(self) -> List[str]:
         """Pop all newly detected move tokens since the last frame."""
@@ -169,6 +208,10 @@ class VisionTracker:
                     if self._mini_frame_rgb is not None
                     else None
                 ),
+                purple_hold_progress=min(1.0, self._purple_hold_timer / config.GESTURE_HOLD_TIME),
+                domain_hold_progress=min(1.0, self._domain_hold_timer / config.GESTURE_HOLD_TIME),
+                both_hands_raised=self._both_hands_raised,
+                landmarks_z=dict(self._smoothed_z),
             )
 
     def _open_working_camera(self) -> Tuple[Optional[cv2.VideoCapture], int]:
@@ -359,12 +402,14 @@ class VisionTracker:
         now: float,
         preview_small: np.ndarray,
     ) -> None:
-        alpha = config.EMA_ALPHA
         with self._lock:
             self._prev_smoothed = dict(self._smoothed)
             for name, pt in raw.items():
                 if name in self._smoothed:
                     px, py = self._smoothed[name]
+                    # Velocity-adaptive EMA: fast response (<50ms) on strikes, smooth when idle
+                    delta = math.hypot(pt[0] - px, pt[1] - py)
+                    alpha = 0.78 if ("wrist" in name and delta > 0.032) else config.EMA_ALPHA
                     self._smoothed[name] = (
                         alpha * pt[0] + (1.0 - alpha) * px,
                         alpha * pt[1] + (1.0 - alpha) * py,
@@ -414,16 +459,18 @@ class VisionTracker:
         if self._baseline_torso_x is None:
             self._baseline_torso_x = torso_mid_x
 
-        # Crouch & lean
-        self._is_crouching = (
-            nose[1] - self._baseline_nose_y
-        ) > config.CROUCH_DROP_THRESHOLD
+        # Crouch & lean (more sensitive in Seat Mode for desk/chair play)
+        crouch_thresh = config.CROUCH_DROP_THRESHOLD * (0.60 if self._seat_mode else 1.0)
+        self._is_crouching = (nose[1] - self._baseline_nose_y) > crouch_thresh
 
+        deadzone = config.LEAN_DEADZONE * (0.75 if self._seat_mode else 1.0)
+        lean_gain = 5.2 if self._seat_mode else 4.0
         raw_lean = torso_mid_x - self._baseline_torso_x
-        if abs(raw_lean) < config.LEAN_DEADZONE:
+        if abs(raw_lean) < deadzone:
             self._lean_x = 0.0
+            self._baseline_torso_x = 0.995 * self._baseline_torso_x + 0.005 * torso_mid_x
         else:
-            self._lean_x = max(-1.0, min(1.0, raw_lean * 4.0))
+            self._lean_x = max(-1.0, min(1.0, raw_lean * lean_gain))
 
         # High Guard: both wrists held steady near the nose
         near_nose = (
@@ -443,18 +490,71 @@ class VisionTracker:
         self._left_wrist_hist.append((now, l_wr[0], l_wr[1]))
         self._right_wrist_hist.append((now, r_wr[0], r_wr[1]))
 
+        # Track player arm-span scale for distance-adaptive thresholds
+        cur_span = max(_dist_2d(l_sh, l_wr), _dist_2d(r_sh, r_wr))
+        if cur_span > 0.10:
+            self._arm_span = 0.92 * self._arm_span + 0.08 * cur_span
+
+        # Hold Gesture 1 (0.8s): Hollow Purple — both wrists within 0.12 distance at chest center
+        wrists_together_chest = (
+            _dist_2d(l_wr, r_wr) < 0.12
+            and (shoulder_y - 0.04) <= l_wr[1] <= (shoulder_y + 0.20)
+            and (shoulder_y - 0.04) <= r_wr[1] <= (shoulder_y + 0.20)
+        )
+        if wrists_together_chest and not self._is_guarding:
+            self._purple_hold_timer += dt
+            if self._purple_hold_timer >= config.GESTURE_HOLD_TIME:
+                self._purple_hold_timer = 0.0
+                if now - self._last_special_gesture_time >= 1.5:
+                    self._move_queue.append("PURPLE_HOLD")
+                    self._last_special_gesture_time = now
+        else:
+            self._purple_hold_timer = max(0.0, self._purple_hold_timer - dt * 2.0)
+
+        # Hold Gesture 2 (0.8s): Domain Expansion — both hands raised high in front of face/head
+        hands_raised_high = (
+            l_wr[1] < nose[1] - 0.04
+            and r_wr[1] < nose[1] - 0.04
+            and _dist_2d(l_wr, r_wr) >= 0.12
+        )
+        self._both_hands_raised = l_wr[1] < nose[1] - 0.02 and r_wr[1] < nose[1] - 0.02
+        if hands_raised_high:
+            self._domain_hold_timer += dt
+            if self._domain_hold_timer >= config.GESTURE_HOLD_TIME:
+                self._domain_hold_timer = 0.0
+                if now - self._last_special_gesture_time >= 1.5:
+                    self._move_queue.append("DOMAIN_HOLD")
+                    self._last_special_gesture_time = now
+        else:
+            self._domain_hold_timer = max(0.0, self._domain_hold_timer - dt * 2.0)
+
         if self._is_guarding:
             return
 
-        # Special Gesture 1: Both hands raised high above head -> Domain / Hollow Purple
+        # Quick rematch / overhead signal
         if (
             now - self._last_special_gesture_time >= 1.8
-            and l_wr[1] < nose[1] - 0.12
-            and r_wr[1] < nose[1] - 0.12
+            and l_wr[1] < nose[1] - 0.14
+            and r_wr[1] < nose[1] - 0.14
         ):
             self._move_queue.append("HANDS_UP")
             self._last_special_gesture_time = now
             return
+
+        # Special Gesture 3: Horizontal Slash Sweep -> Cursed Cleave
+        if now - self._last_special_gesture_time >= 0.90:
+            span_scale = max(0.7, min(1.6, self._arm_span / 0.25))
+            for ang, hist in ((l_angle, self._left_wrist_hist), (r_angle, self._right_wrist_hist)):
+                if ang > 125.0 and len(hist) >= 3:
+                    t0, x0, y0 = hist[-3]
+                    t1, x1, y1 = hist[-1]
+                    hdt = max(1e-3, t1 - t0)
+                    vx = abs(x1 - x0) / hdt
+                    vy = abs(y1 - y0) / hdt
+                    if vx > 1.35 * span_scale and vy < 0.65 * vx:
+                        self._move_queue.append("CLEAVE_GESTURE")
+                        self._last_special_gesture_time = now
+                        return
 
         # Special Gesture 2: Simultaneous double-arm extension -> Black Flash / Cleave
         if now - self._last_special_gesture_time >= 1.1:
@@ -519,15 +619,19 @@ class VisionTracker:
     ) -> None:
         if now - self._last_strike_time[side] < config.STRIKE_COOLDOWN:
             return
-        if len(wrist_hist) < 3:
+        if len(wrist_hist) < 2:
             return
 
-        idx_back = max(0, len(wrist_hist) - 3)
+        # Use 2-frame (~66ms) window for <100ms trigger latency
+        idx_back = max(0, len(wrist_hist) - 2)
+        if idx_back > 0 and (now - wrist_hist[idx_back][0]) < 0.025:
+            idx_back = max(0, len(wrist_hist) - 3)
         prev_t, prev_x, prev_y = wrist_hist[idx_back]
         step_dt = max(1e-3, now - prev_t)
         vx = (wrist[0] - prev_x) / step_dt
         vy = (wrist[1] - prev_y) / step_dt
         speed = math.hypot(vx, vy)
+        span_scale = max(0.16, self._arm_span) / 0.25
 
         # Z-depth forward punch check (handles punches aimed straight at the camera lens)
         wr_key = f"{side}_wrist"
@@ -539,9 +643,9 @@ class VisionTracker:
         )
 
         # 1. Uppercut: sharp upward (-dy) acceleration from chest past chin/nose
-        recent_low_y = max(y for t, _, y in wrist_hist if now - t <= 0.35)
+        recent_low_y = max(y for t, _, y in wrist_hist if now - t <= 0.30)
         if (
-            vy < config.UPPERCUT_MIN_VY
+            vy < config.UPPERCUT_MIN_VY * span_scale
             and recent_low_y > shoulder_y - 0.03
             and wrist[1] < nose_y + 0.11
         ):
@@ -549,27 +653,30 @@ class VisionTracker:
             self._last_strike_time[side] = now
             return
 
-        # 2. Jab / Cross: elbow opens from retracted (<105 deg) to extended (>128 deg) or Z-thrusts toward lens
-        recent_angles = [a for t, a in angle_hist if now - t <= 0.40]
+        # 2. Jab / Cross: rapid elbow opening (<100ms) or Z-thrust toward lens
+        recent_angles = [a for t, a in angle_hist if now - t <= 0.28]
         was_retracted = any(a < config.JAB_ANGLE_RETRACTED for a in recent_angles)
         angle_delta = (angle - min(recent_angles)) if recent_angles else 0.0
-        if was_retracted and (
-            (angle > config.JAB_ANGLE_EXTENDED and (speed > config.JAB_MIN_VELOCITY or angle_delta > 28.0))
-            or (z_thrust and angle > 110.0)
+        if was_retracted and angle_delta >= 22.0 and (
+            (angle > config.JAB_ANGLE_EXTENDED and speed > config.JAB_MIN_VELOCITY * span_scale)
+            or (z_thrust and angle > 112.0)
         ):
             self._move_queue.append(jab_token)
             self._last_strike_time[side] = now
             return
 
-        # 3. Hook: elbow stays bent (55-132 deg) while wrist sweeps across torso midline
+        # 3. Hook: bent elbow (55-132 deg) sweeping across or rapidly inward toward torso midline
         if config.HOOK_ANGLE_MIN <= angle <= config.HOOK_ANGLE_MAX:
-            recent_xs = [x for t, x, _ in wrist_hist if now - t <= 0.32]
-            if recent_xs and abs(vx) > config.HOOK_MIN_VX:
+            recent_xs = [x for t, x, _ in wrist_hist if now - t <= 0.16]
+            if recent_xs and abs(vx) > config.HOOK_MIN_VX * span_scale:
                 crossed_midline = (
                     (min(recent_xs) < torso_mid_x < wrist[0])
                     or (max(recent_xs) > torso_mid_x > wrist[0])
                 )
-                if crossed_midline:
+                inward_sweep = (
+                    abs(wrist[0] - torso_mid_x) < abs(recent_xs[0] - torso_mid_x) - 0.06 * span_scale
+                )
+                if crossed_midline or inward_sweep:
                     self._move_queue.append(hook_token)
                     self._last_strike_time[side] = now
 

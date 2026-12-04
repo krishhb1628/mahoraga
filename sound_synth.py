@@ -117,3 +117,21 @@ class SoundSynth:
         boom = np.sin(2.0 * np.pi * (80.0 * np.exp(-5.0 * t) + 30.0) * t)
         noise = rng.uniform(-1.0, 1.0, size=t.shape) * np.exp(-12.0 * t)
         self._sounds["slam_hit"] = self._to_sound((0.8 * boom + 0.4 * noise) * np.exp(-5.5 * t), 0.72)
+
+        # 9. Slip / Duck / Dash Whoosh
+        t = np.linspace(0, 0.18, int(self.SAMPLE_RATE * 0.18), endpoint=False)
+        air = rng.uniform(-1.0, 1.0, size=t.shape) * np.sin(np.pi * t / 0.18)
+        tone = 0.35 * np.sin(2.0 * np.pi * (240.0 + 380.0 * t) * t)
+        whoosh = self._to_sound((0.65 * air + tone) * np.exp(-8.0 * t), 0.42)
+        self._sounds["dodge_whoosh"] = whoosh
+        self._sounds["dash"] = whoosh
+
+        # 10. Hollow Purple Charge Hum
+        t = np.linspace(0, 0.35, int(self.SAMPLE_RATE * 0.35), endpoint=False)
+        hum = 0.55 * np.sin(2.0 * np.pi * (140.0 + 260.0 * t) * t) + 0.3 * np.sin(2.0 * np.pi * 420.0 * t)
+        self._sounds["purple_charge"] = self._to_sound(hum * np.sin(np.pi * t / 0.35), 0.40)
+
+        # 11. Mimic Combo Warning Chime
+        t = np.linspace(0, 0.24, int(self.SAMPLE_RATE * 0.24), endpoint=False)
+        mimic = 0.5 * np.sin(2.0 * np.pi * 520.0 * t) + 0.4 * np.sin(2.0 * np.pi * 780.0 * t)
+        self._sounds["mimic_chime"] = self._to_sound(mimic * np.exp(-10.0 * t), 0.45)
