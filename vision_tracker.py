@@ -502,7 +502,23 @@ class VisionTracker:
     ) -> None:
         with self._lock:
             self._prev_smoothed = dict(self._smoothed)
-            for name, pt in raw.items():
+            filtered_raw = dict(raw)
+            for l_key, r_key in (("left_wrist", "right_wrist"), ("left_elbow", "right_elbow")):
+                c_l, c_r = filtered_raw.get(l_key), filtered_raw.get(r_key)
+                p_l, p_r = self._smoothed.get(l_key), self._smoothed.get(r_key)
+                if c_l and c_r and p_l and p_r and math.hypot(p_l[0] - p_r[0], p_l[1] - p_r[1]) > 0.12:
+                    same_cost = math.hypot(c_l[0] - p_l[0], c_l[1] - p_l[1]) + math.hypot(c_r[0] - p_r[0], c_r[1] - p_r[1])
+                    swap_cost = math.hypot(c_l[0] - p_r[0], c_l[1] - p_r[1]) + math.hypot(c_r[0] - p_l[0], c_r[1] - p_l[1])
+                    if swap_cost < same_cost * 0.65:
+                        filtered_raw.pop(l_key, None)
+                        filtered_raw.pop(r_key, None)
+                        continue
+                if c_l and p_l and p_r and math.hypot(c_l[0] - p_r[0], c_l[1] - p_r[1]) < 0.045:
+                    filtered_raw.pop(l_key, None)
+                if c_r and p_l and p_r and math.hypot(c_r[0] - p_l[0], c_r[1] - p_l[1]) < 0.045:
+                    filtered_raw.pop(r_key, None)
+
+            for name, pt in filtered_raw.items():
                 if name in self._smoothed:
                     px, py = self._smoothed[name]
                     # Velocity-adaptive EMA: fast response (<50ms) on strikes, smooth when idle

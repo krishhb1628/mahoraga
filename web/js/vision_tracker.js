@@ -39,6 +39,7 @@ export class VisionTracker {
     this.poseDetected = false;
 
     this._smoothed = {};
+    this._smoothedZ = {};
     this._baselineNoseX = null;
     this._baselineNoseY = null;
     this._baselineTorsoX = null;
@@ -275,12 +276,12 @@ export class VisionTracker {
         this._lastVideoTime = vt;
         const nowMs = performance.now();
         const res = this.poseLandmarker.detectForVideo(this.videoEl, nowMs);
-        this._drawMiniPreview(res);
         if (res.landmarks && res.landmarks.length > 0) {
           this._processLandmarks(res.landmarks[0], nowMs / 1000.0);
         } else {
           this.poseDetected = false;
         }
+        this._drawMiniPreview(res);
       }
     }
     requestAnimationFrame(() => this._pumpVideo());
@@ -307,26 +308,40 @@ export class VisionTracker {
       ctx.setLineDash([]);
     }
 
-    if (res.landmarks && res.landmarks.length > 0) {
-      const lms = res.landmarks[0];
-      const conns = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
+    if (this.poseDetected) {
+      const sm = this._smoothed;
+      const conns = [
+        ["left_shoulder", "right_shoulder"],
+        ["left_shoulder", "left_elbow"],
+        ["left_elbow", "left_wrist"],
+        ["right_shoulder", "right_elbow"],
+        ["right_elbow", "right_wrist"],
+        ["left_shoulder", "left_hip"],
+        ["right_shoulder", "right_hip"],
+        ["left_hip", "right_hip"],
+        ["left_hip", "left_knee"],
+        ["left_knee", "left_foot"],
+        ["right_hip", "right_knee"],
+        ["right_knee", "right_foot"],
+      ];
       ctx.strokeStyle = this._calibCollecting ? "#ffbe30" : "#00e5ff";
       ctx.lineWidth = 2;
       for (const [a, b] of conns) {
-        if (lms[a] && lms[b]) {
+        const pa = sm[a], pb = sm[b];
+        if (pa && pb && pa[1] <= 1.04 && pb[1] <= 1.04) {
           ctx.beginPath();
-          ctx.moveTo((1 - lms[a].x) * w, lms[a].y * h);
-          ctx.lineTo((1 - lms[b].x) * w, lms[b].y * h);
+          ctx.moveTo(pa[0] * w, pa[1] * h);
+          ctx.lineTo(pb[0] * w, pb[1] * h);
           ctx.stroke();
         }
       }
-      // Draw joint markers so player sees their body being tracked & marked
+      // Draw stabilized joint markers so player sees clean tracking without occlusion tangles
       ctx.fillStyle = this._calibCollecting ? "#32eb82" : "#ffe664";
-      for (const idx of Object.values(LANDMARK_IDX)) {
-        const pt = lms[idx];
-        if (pt && (pt.visibility == null || pt.visibility >= 0.35)) {
+      for (const name of Object.keys(LANDMARK_IDX)) {
+        const pt = sm[name];
+        if (pt && pt[1] <= 1.04) {
           ctx.beginPath();
-          ctx.arc((1 - pt.x) * w, pt.y * h, 3, 0, Math.PI * 2);
+          ctx.arc(pt[0] * w, pt[1] * h, 3, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -334,14 +349,39 @@ export class VisionTracker {
   }
 
   _processLandmarks(lm, now) {
+    const candidates = {};
     for (const [name, idx] of Object.entries(LANDMARK_IDX)) {
       const pt = lm[idx];
       if (!pt) continue;
+      const vis = pt.visibility != null ? pt.visibility : 1.0;
       // Ignore low-confidence occluded jumps once we have an initial position
-      if (pt.visibility != null && pt.visibility < 0.35 && this._smoothed[name]) continue;
+      if (vis < 0.42 && this._smoothed[name]) continue;
       // Mirror X for natural shadowboxing
-      const mx = 1.0 - pt.x;
-      const my = pt.y;
+      candidates[name] = [1.0 - pt.x, pt.y, pt.z != null ? pt.z : 0.0, vis];
+    }
+
+    // Swap & occlusion-collapse guard for left/right elbows and wrists
+    for (const [lKey, rKey] of [["left_wrist", "right_wrist"], ["left_elbow", "right_elbow"]]) {
+      const cL = candidates[lKey], cR = candidates[rKey];
+      const pL = this._smoothed[lKey], pR = this._smoothed[rKey];
+      if (cL && cR && pL && pR && dist2d(pL, pR) > 0.12) {
+        const sameCost = dist2d(cL, pL) + dist2d(cR, pR);
+        const swapCost = dist2d(cL, pR) + dist2d(cR, pL);
+        if (swapCost < sameCost * 0.65) {
+          delete candidates[lKey];
+          delete candidates[rKey];
+          continue;
+        }
+      }
+      if (cL && pL && ((dist2d(cL, pL) > 0.32 && cL[3] < 0.78) || (pR && dist2d(cL, pR) < 0.045 && cL[3] < 0.72))) {
+        delete candidates[lKey];
+      }
+      if (cR && pR && ((dist2d(cR, pR) > 0.32 && cR[3] < 0.78) || (pL && dist2d(cR, pL) < 0.045 && cR[3] < 0.72))) {
+        delete candidates[rKey];
+      }
+    }
+
+    for (const [name, [mx, my, mz]] of Object.entries(candidates)) {
       if (this._smoothed[name]) {
         const delta = Math.hypot(mx - this._smoothed[name][0], my - this._smoothed[name][1]);
         // Velocity-adaptive EMA: crushes resting jitter, keeps fast punches/tilts crisp
@@ -350,8 +390,11 @@ export class VisionTracker {
           this._smoothed[name][0] * (1 - alpha) + mx * alpha,
           this._smoothed[name][1] * (1 - alpha) + my * alpha,
         ];
+        const prevZ = this._smoothedZ[name] != null ? this._smoothedZ[name] : mz;
+        this._smoothedZ[name] = prevZ * (1 - alpha) + mz * alpha;
       } else {
         this._smoothed[name] = [mx, my];
+        this._smoothedZ[name] = mz;
       }
     }
 
@@ -492,8 +535,8 @@ export class VisionTracker {
 
     this._leftAngleHist.push([now, lAngle]);
     this._rightAngleHist.push([now, rAngle]);
-    this._leftWristHist.push([now, lWr[0], lWr[1]]);
-    this._rightWristHist.push([now, rWr[0], rWr[1]]);
+    this._leftWristHist.push([now, lWr[0], lWr[1], this._smoothedZ.left_wrist ?? 0.0]);
+    this._rightWristHist.push([now, rWr[0], rWr[1], this._smoothedZ.right_wrist ?? 0.0]);
     if (this._leftAngleHist.length > 20) this._leftAngleHist.shift();
     if (this._rightAngleHist.length > 20) this._rightAngleHist.shift();
     if (this._leftWristHist.length > 15) this._leftWristHist.shift();
@@ -574,24 +617,29 @@ export class VisionTracker {
     }
 
     // Standard punches (L, R, H_L, H_R, U)
-    this._classifyHand("left", lAngle, this._leftAngleHist, this._leftWristHist, spanScale, now);
-    this._classifyHand("right", rAngle, this._rightAngleHist, this._rightWristHist, spanScale, now);
+    this._classifyHand("left", lAngle, this._leftAngleHist, this._leftWristHist, this._smoothedZ.left_shoulder ?? 0.0, spanScale, now);
+    this._classifyHand("right", rAngle, this._rightAngleHist, this._rightWristHist, this._smoothedZ.right_shoulder ?? 0.0, spanScale, now);
   }
 
-  _classifyHand(side, curAngle, angleHist, wristHist, spanScale, now) {
+  _classifyHand(side, curAngle, angleHist, wristHist, shoulderZ, spanScale, now) {
     if (now - this._lastStrikeTime[side] < config.STRIKE_COOLDOWN || wristHist.length < 3) return;
-    const [t0, x0, y0] = wristHist[wristHist.length - 3];
-    const [t1, x1, y1] = wristHist[wristHist.length - 1];
+    const [t0, x0, y0, z0 = 0.0] = wristHist[wristHist.length - 3];
+    const [t1, x1, y1, z1 = 0.0] = wristHist[wristHist.length - 1];
     const hdt = Math.max(1e-3, t1 - t0);
     const vx = (x1 - x0) / hdt;
     const vy = (y1 - y0) / hdt;
+    const vz = (z1 - z0) / hdt;
     const speed = Math.hypot(vx, vy);
+    const zExtend = z1 - shoulderZ;
     const wasBent = angleHist.some(([t, a]) => now - t <= 0.30 && a < 118.0);
 
     if (vy < -config.UPPER_VEL_THRESHOLD * spanScale && curAngle < 135.0) {
       this._moveQueue.push("U");
       this._lastStrikeTime[side] = now;
-    } else if (curAngle >= config.ELBOW_EXTEND_MIN_ANGLE && wasBent && speed >= config.JAB_VEL_THRESHOLD * spanScale) {
+    } else if (
+      (curAngle >= config.ELBOW_EXTEND_MIN_ANGLE && wasBent && speed >= config.JAB_VEL_THRESHOLD * spanScale)
+      || (wasBent && vz <= -0.72 * spanScale && zExtend <= -0.22 && curAngle >= 85.0)
+    ) {
       this._moveQueue.push(side === "left" ? "L" : "R");
       this._lastStrikeTime[side] = now;
     } else if (curAngle <= config.ELBOW_HOOK_MAX_ANGLE && Math.abs(vx) >= config.HOOK_VEL_THRESHOLD * spanScale) {
