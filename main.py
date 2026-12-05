@@ -354,6 +354,10 @@ class MahoragaArena3DGame:
         self.calibration_timer = config.CALIBRATION_DURATION
         self.calib_done = {"JAB": False, "HOOK": False, "UPPER": False, "GUARD": False}
         self._prev_snapshot_lean_x = 0.0
+        self.boss_poise = 100.0
+        self.boss_hyper_armor = False
+        self.boss_windup_total = 0.55
+        self.last_player_strike_time = -10.0
         if self.calibrating:
             self.tracker.begin_body_mark()
         self.drill_idx = 0
@@ -1054,6 +1058,7 @@ class MahoragaArena3DGame:
         now = time.perf_counter()
         self.last_detected_move = token
         self.total_punches_thrown += 1
+        self.last_player_strike_time = self.elapsed
         self.player_punch_times.append(now)
         self.combo_buffer.append((now, token))
         exhausted = self.player_stamina < config.STAMINA_PUNCH_COST
@@ -1138,6 +1143,15 @@ class MahoragaArena3DGame:
         self.b_vz += (kdz / kdl) * kb_force
         self.p_vx += (kdx / kdl) * 90.0
         self.p_vz += (kdz / kdl) * 90.0
+        self.boss_poise = max(0.0, self.boss_poise - (28.0 if is_heavy else 18.0))
+        if self.boss_state == "IDLE":
+            self.boss_attack_cooldown = min(0.75, self.boss_attack_cooldown + (0.26 if is_heavy else 0.18))
+        if self.boss_poise <= 0.0 and self.boss_state != "STAGGER" and not self.boss_hyper_armor:
+            self.boss_poise = 100.0
+            self.boss_hyper_armor = True
+            self.boss_state = "STAGGER"
+            self.boss_state_timer = 0.36
+            self.floating_texts.append(FloatingText3D(self.bx, 235.0, self.bz, 32.0, "POISE BREAK!", config.GOLD_BRIGHT, 0.9, 0.9))
         spark_col = config.CYAN if outcome.resistance_applied < 0.35 else config.ORANGE
         self.particle_sys.spawn_hit_impact(ix, iy, iz, spark_col)
         self.shockwaves.append(Shockwave3D(ix, iy, iz, 95.0, spark_col, 0.25, 0.25))
@@ -1252,14 +1266,16 @@ class MahoragaArena3DGame:
                     atk_type, arm = self.adapter.choose_attack_strategy(is_guarding, dist, random.random())
                     if atk_type == "OVERHEAD_TELEGRAPH":
                         self.boss_state = "OVERHEAD_TELEGRAPH"
-                        self.boss_state_timer = max(0.40, 0.72 * windup_scale)
+                        self.boss_state_timer = max(0.68, 0.78 * windup_scale)
+                        self.boss_windup_total = self.boss_state_timer
                         self.sound.play("warning_tone")
                     else:
                         self.boss_attack_type = atk_type
                         self.boss_strike_arm = arm
                         self.boss_move_token = "R" if arm == "RIGHT" else "L"
                         self.boss_state = "WINDUP"
-                        self.boss_state_timer = random.uniform(0.38, 0.52) * windup_scale
+                        self.boss_state_timer = max(0.52, random.uniform(0.46, 0.60) * windup_scale)
+                        self.boss_windup_total = self.boss_state_timer
         elif self.boss_state == "WINDUP":
             if dist > 185.0:
                 self.bx += (dx / max(1.0, dist)) * cfg["stalk_speed"] * 0.65 * boss_tempo * dt
@@ -1290,6 +1306,7 @@ class MahoragaArena3DGame:
                     self._start_replicated_boss_move(next_tok, windup_mult=chain_mult)
                 else:
                     self.boss_combo_queue.clear()
+                    self.boss_hyper_armor = False
                     self.boss_state = "IDLE"
                     base_cd = random.uniform(0.32, 0.78)
                     self.boss_attack_cooldown = max(0.18, base_cd / max(0.55, boss_tempo))
@@ -1315,17 +1332,22 @@ class MahoragaArena3DGame:
             self.boss_strike_arm = "LEFT"
             self.boss_attack_type = "BLUE"
         self.boss_state = "WINDUP"
-        self.boss_state_timer = config.BOSS_HEAVY_WINDUP * windup_mult
+        self.boss_state_timer = max(0.52, config.BOSS_HEAVY_WINDUP * windup_mult)
+        self.boss_windup_total = self.boss_state_timer
 
     def _resolve_boss_hit(self, dmg: float, unblockable: bool, is_guarding: bool, is_crouching: bool, sword: bool) -> None:
         ddx, ddz = self.px - self.bx, self.pz - self.bz
         ddl = math.hypot(ddx, ddz) or 1.0
         nx, nz = ddx / ddl, ddz / ddl
 
-        # Active real-life dodge: Shift Dash OR Duck/Crouch OR Lateral Slip/Lean
-        slipped = (not unblockable) and abs(self.player_lean_x) >= 0.35
+        # Active real-life dodge: Shift Dash OR Duck/Crouch OR Lateral Slip/Lean (+ 0.20s combo-cancel grace)
+        cancel_grace = (self.elapsed - self.last_player_strike_time) <= 0.20
+        slip_thresh = 0.25 if cancel_grace else 0.35
+        slipped = (not unblockable) and abs(self.player_lean_x) >= slip_thresh
         ducked = is_crouching
         if self.dash_invuln_timer > 0.0 or slipped or ducked:
+            self.kb_active_move = None
+            self.webcam_punch_anim = None
             if self.dodge_cooldown <= 0.0:
                 self.dodge_cooldown = 0.35
                 if self.has_energy_powers:
@@ -1416,16 +1438,19 @@ class MahoragaArena3DGame:
         tr_el: Vec3 = (60.0 - sx, 150.0 - sy, 18.0)
         tr_wr: Vec3 = (46.0 - sx, 128.0 - sy, 48.0)
         if self.boss_state == "WINDUP":
+            wp = max(0.0, min(1.0, 1.0 - self.boss_state_timer / max(0.1, self.boss_windup_total)))
+            ease_out = 1.0 - (1.0 - min(1.0, wp / 0.72)) ** 2
+            t_rec = -18.0 * ease_out
             if self.boss_move_token == "H_L":
-                tl_el, tl_wr = (-92.0, 174.0, 6.0), (-98.0, 178.0, 32.0)
+                tl_el, tl_wr = (-98.0, 176.0, 2.0), (-108.0, 182.0, 26.0)
             elif self.boss_move_token == "H_R":
-                tr_el, tr_wr = (92.0, 174.0, 6.0), (98.0, 178.0, 32.0)
+                tr_el, tr_wr = (98.0, 176.0, 2.0), (108.0, 182.0, 26.0)
             elif self.boss_move_token == "U":
-                tl_el, tl_wr = (-56.0, 118.0, 10.0), (-42.0, 96.0, 26.0)
+                tl_el, tl_wr = (-58.0, 114.0, 6.0), (-44.0, 90.0, 20.0)
             elif self.boss_strike_arm == "LEFT":
-                tl_el, tl_wr = (-66.0, 192.0, -8.0), (-52.0, 214.0, -20.0)
+                tl_el, tl_wr = (-70.0, 196.0, -14.0), (-56.0, 218.0, -26.0)
             else:
-                tr_el, tr_wr = (64.0, 198.0, -4.0), (54.0, 222.0, -16.0)
+                tr_el, tr_wr = (68.0, 202.0, -10.0), (58.0, 226.0, -22.0)
         elif self.boss_state in ("STRIKE", "PARRY_COUNTER"):
             if self.boss_move_token == "H_L" and self.boss_state == "STRIKE":
                 tl_el, tl_wr = (-18.0, 172.0, 88.0), (24.0, 168.0, 126.0)
@@ -1438,13 +1463,15 @@ class MahoragaArena3DGame:
             else:
                 tr_el, tr_wr = (36.0, 152.0, 76.0), (12.0, 140.0, 130.0)
         elif self.boss_state == "OVERHEAD_TELEGRAPH":
-            tl_el, tl_wr = (-42.0, 242.0, 12.0), (-22.0, 282.0, 28.0)
-            tr_el, tr_wr = (42.0, 245.0, 12.0), (22.0, 285.0, 28.0)
+            t_rec = -14.0
+            tl_el, tl_wr = (-42.0, 248.0, 10.0), (-22.0, 290.0, 24.0)
+            tr_el, tr_wr = (42.0, 250.0, 10.0), (22.0, 292.0, 24.0)
         elif self.boss_state == "OVERHEAD_SLAM":
             tl_el, tl_wr = (-24.0, 112.0, 82.0), (-12.0, 38.0, 132.0)
             tr_el, tr_wr = (24.0, 110.0, 82.0), (12.0, 35.0, 135.0)
         adapt_prog, player_mult = self._get_boss_adapt_speed()
-        arm_rate = 14.0 + (28.0 * min(1.3, player_mult) - 14.0) * adapt_prog
+        is_snap = self.boss_state in ("STRIKE", "OVERHEAD_SLAM", "PARRY_COUNTER")
+        arm_rate = 38.0 if is_snap else (14.0 + (26.0 * min(1.3, player_mult) - 14.0) * adapt_prog)
         k = 1.0 - math.exp(-arm_rate * dt)
         self._boss_recoil += (t_rec - self._boss_recoil) * k
         self._boss_l_el = tuple(c + (t - c) * k for c, t in zip(self._boss_l_el, tl_el))  # type: ignore
@@ -1964,6 +1991,40 @@ class MahoragaArena3DGame:
             vig = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
             pygame.draw.rect(vig, (220, 20, 40, da), (0, 0, config.WIDTH, config.HEIGHT), 18)
             self.screen.blit(vig, (0, 0))
+
+        # 2D Shrinking Windup Ring & Peripheral Screen-Edge Danger Arc
+        if not self.calibrating and self.boss_state in ("WINDUP", "OVERHEAD_TELEGRAPH"):
+            total = max(0.1, self.boss_windup_total)
+            frac = max(0.0, min(1.0, self.boss_state_timer / total))
+            is_overhead = self.boss_state == "OVERHEAD_TELEGRAPH"
+            is_world = self.boss_attack_type == "WORLD_SLASH"
+            is_gold = self.boss_attack_type == "GOLD"
+            urgent = self.boss_state_timer <= 0.18
+            ring_col = config.WHITE if urgent else (config.CRIMSON if (is_overhead or is_world) else (config.GOLD_BRIGHT if is_gold else config.CYAN))
+            proj = self.camera.project((self.bx, 165.0, self.bz))
+            if proj is not None:
+                sx_p, sy_p = int(proj[0]), int(proj[1])
+                r = int(22 + 70 * frac)
+                pygame.draw.circle(self.screen, ring_col, (sx_p, sy_p), r, 4 if urgent else 3)
+                pygame.draw.circle(self.screen, ring_col, (sx_p, sy_p), 22, 1)
+            ew = 10 if urgent else 6
+            if is_overhead:
+                pygame.draw.line(self.screen, ring_col, (140, 10), (config.WIDTH - 140, 10), ew)
+            elif self.boss_strike_arm == "LEFT":
+                pygame.draw.line(self.screen, ring_col, (10, 120), (10, config.HEIGHT - 120), ew)
+            else:
+                pygame.draw.line(self.screen, ring_col, (config.WIDTH - 10, 120), (config.WIDTH - 10, config.HEIGHT - 120), ew)
+            cue = (
+                "OVERHEAD SLAM — DUCK NOW! [C]" if is_overhead else (
+                    "WORLD SLASH — SLIP / DASH!" if is_world else (
+                        "HYPER ARMOR! DODGE / PARRY!" if self.boss_hyper_armor else (
+                            "GOLD BLADE — SLIP / PARRY! [F]" if is_gold else "INCOMING STRIKE — PARRY [F] / SLIP!"
+                        )
+                    )
+                )
+            )
+            cs = self.font_sm.render(cue, True, ring_col)
+            self.screen.blit(cs, (config.WIDTH // 2 - cs.get_width() // 2, 124))
         self._draw_bar(36, 24, 420, 24, self.player_hp, config.PLAYER_MAX_HP, config.CYAN, f"SHADOWBOXER | HITS: {self.total_hits}")
         en_col = config.GOLD_BRIGHT if self.player_energy >= config.MAX_ENERGY else config.VIOLET
         en_lbl = "OVERDRIVE READY! (PURPLE / DOMAIN)" if self.player_energy >= config.MAX_ENERGY else "CURSED ENERGY"

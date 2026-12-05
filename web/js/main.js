@@ -180,8 +180,12 @@ export class MahoragaArena3DGame {
     this.bossStrafeDir = 1.0;
     this.playerPunchTimes = [];
     this.bossStateTimer = 0;
+    this.bossWindupTotal = 0.55;
     this.bossAttackCooldown = cfg.attack_interval;
     this.bossHitResolved = false;
+    this.bossPoise = 100.0;
+    this.bossHyperArmor = false;
+    this.lastPlayerStrikeTime = -10.0;
 
     this._bossLEl = [-60, 148, 16];
     this._bossLWr = [-46, 128, 44];
@@ -885,6 +889,7 @@ export class MahoragaArena3DGame {
   _processPlayerStrike(token) {
     const nowSec = performance.now() / 1000.0;
     this.lastDetectedMove = token;
+    this.lastPlayerStrikeTime = this.elapsed;
     this.totalPunchesThrown += 1;
     this.playerPunchTimes.push(nowSec);
     if (this.playerPunchTimes.length > 10) this.playerPunchTimes.shift();
@@ -978,6 +983,19 @@ export class MahoragaArena3DGame {
     this.bVx += (kdx / kdl) * kbForce; this.bVz += (kdz / kdl) * kbForce;
     this.pVx += (kdx / kdl) * 90.0; this.pVz += (kdz / kdl) * 90.0;
 
+    // Poise / Hit-Flinch Rhythm: delay boss startup mid-combo until poise breaks -> Hyper-Armor
+    this.bossPoise = Math.max(0.0, this.bossPoise - (isHeavy ? 28.0 : 18.0));
+    if (this.bossState === "IDLE") {
+      this.bossAttackCooldown = Math.min(0.75, this.bossAttackCooldown + (isHeavy ? 0.26 : 0.18));
+    }
+    if (this.bossPoise <= 0.0 && this.bossState !== "STAGGER" && !this.bossHyperArmor) {
+      this.bossPoise = 100.0;
+      this.bossHyperArmor = true;
+      this.bossState = "STAGGER";
+      this.bossStateTimer = 0.36;
+      this.floatingTexts.push({ x: this.bx, y: 235, z: this.bz, vy: 32, text: "POISE BREAK!", color: config.GOLD_BRIGHT, life: 0.9 });
+    }
+
     const sparkCol = out.resistanceApplied < 0.35 ? config.CYAN : config.ORANGE;
     this.particleSys.spawnHitImpact(ix, iy, iz, sparkCol);
     this.shockwaves.push({ x: ix, y: iy, z: iz, maxRadius: 95, color: sparkCol, life: 0.25, maxLife: 0.25 });
@@ -1040,7 +1058,8 @@ export class MahoragaArena3DGame {
       this.bossStrikeArm = "LEFT"; this.bossAttackType = "BLUE";
     }
     this.bossState = "WINDUP";
-    this.bossStateTimer = config.BOSS_HEAVY_WINDUP * windupMult;
+    this.bossStateTimer = Math.max(0.52, config.BOSS_HEAVY_WINDUP * windupMult);
+    this.bossWindupTotal = this.bossStateTimer;
   }
 
   _updateBoss(dt, isGuarding, isCrouching) {
@@ -1052,6 +1071,7 @@ export class MahoragaArena3DGame {
     const bossTempo = (0.58 + (1.05 * playerMult - 0.58) * adaptProg) * (this.bossEnraged ? 1.18 : 1.0);
 
     if (this.bossState === "IDLE") {
+      this.bossPoise = Math.min(100.0, this.bossPoise + 18.0 * dt);
       this.bossFootworkTimer -= dt * bossTempo;
       if (this.bossFootworkTimer <= 0.0) {
         this.bossFootworkTimer = 0.35 + Math.random() * 0.55;
@@ -1095,14 +1115,16 @@ export class MahoragaArena3DGame {
           const [atkType, arm] = this.adapter.chooseAttackStrategy(isGuarding, dist, Math.random());
           if (atkType === "OVERHEAD_TELEGRAPH") {
             this.bossState = "OVERHEAD_TELEGRAPH";
-            this.bossStateTimer = Math.max(0.40, 0.72 * windupScale);
+            this.bossStateTimer = Math.max(0.68, 0.78 * windupScale);
+            this.bossWindupTotal = this.bossStateTimer;
             this.sound.play("warning_tone");
           } else {
             this.bossAttackType = atkType;
             this.bossStrikeArm = arm;
             this.bossMoveToken = arm === "RIGHT" ? "R" : "L";
             this.bossState = "WINDUP";
-            this.bossStateTimer = (0.38 + Math.random() * 0.14) * windupScale;
+            this.bossStateTimer = Math.max(0.52, (0.46 + Math.random() * 0.14) * windupScale);
+            this.bossWindupTotal = this.bossStateTimer;
           }
         }
       }
@@ -1140,6 +1162,7 @@ export class MahoragaArena3DGame {
           this._startReplicatedBossMove(nextTok, chainMult);
         } else {
           this.bossComboQueue = [];
+          this.bossHyperArmor = false;
           this.bossState = "IDLE";
           const baseCd = 0.32 + Math.random() * 0.46;
           this.bossAttackCooldown = Math.max(0.18, baseCd / Math.max(0.55, bossTempo));
@@ -1166,9 +1189,14 @@ export class MahoragaArena3DGame {
     const ddl = Math.hypot(ddx, ddz) || 1.0;
     const nx = ddx / ddl, nz = ddz / ddl;
 
-    const slipped = !unblockable && Math.abs(this.playerLeanX) >= 0.35;
+    // Combo-cancel dodge grace window (0.20s after player punch)
+    const cancelGrace = (this.elapsed - this.lastPlayerStrikeTime) <= 0.20;
+    const slipThresh = cancelGrace ? 0.25 : 0.35;
+    const slipped = !unblockable && Math.abs(this.playerLeanX) >= slipThresh;
     const ducked = isCrouching;
     if (this.dashInvulnTimer > 0.0 || slipped || ducked) {
+      this.kbActiveMove = null;
+      this.webcamPunchAnim = null;
       if (this.dodgeCooldown <= 0.0) {
         this.dodgeCooldown = 0.35;
         if (this.hasEnergyPowers) this.playerEnergy = Math.min(config.MAX_ENERGY, this.playerEnergy + 12.0);
@@ -1254,18 +1282,22 @@ export class MahoragaArena3DGame {
   _updateBossPoseSmoothing(dt) {
     const sx = Math.sin(this.elapsed * 4.8) * 10.0;
     const sy = Math.cos(this.elapsed * 5.6) * 7.0;
-    const tRec = this.bossState === "STAGGER" ? -24.0 : ((this.bossState === "STRIKE" || this.bossState === "PARRY_COUNTER") ? 32.0 : 0.0);
+    let tRec = this.bossState === "STAGGER" ? -24.0 : ((this.bossState === "STRIKE" || this.bossState === "PARRY_COUNTER") ? 32.0 : 0.0);
     let tlEl = [-60 + sx, 152 + sy, 20];
     let tlWr = this.adapter.predictedMove ? [-26 + sx, 162 + sy, 58] : [-44 + sx, 134 + sy, 46];
     let trEl = [60 - sx, 150 - sy, 18];
     let trWr = [46 - sx, 128 - sy, 48];
 
     if (this.bossState === "WINDUP") {
-      if (this.bossMoveToken === "H_L") { tlEl = [-92, 174, 6]; tlWr = [-98, 178, 32]; }
-      else if (this.bossMoveToken === "H_R") { trEl = [92, 174, 6]; trWr = [98, 178, 32]; }
-      else if (this.bossMoveToken === "U") { tlEl = [-56, 118, 10]; tlWr = [-42, 96, 26]; }
-      else if (this.bossStrikeArm === "LEFT") { tlEl = [-66, 192, -8]; tlWr = [-52, 214, -20]; }
-      else { trEl = [64, 198, -4]; trWr = [54, 222, -16]; }
+      // Two-stage anticipation: pull back deeply in 0-72%, then coil for snap
+      const wp = Math.max(0.0, Math.min(1.0, 1.0 - this.bossStateTimer / Math.max(0.1, this.bossWindupTotal)));
+      const easeOut = 1.0 - Math.pow(1.0 - Math.min(1.0, wp / 0.72), 2);
+      tRec = -18.0 * easeOut;
+      if (this.bossMoveToken === "H_L") { tlEl = [-98, 176, 2]; tlWr = [-108, 182, 26]; }
+      else if (this.bossMoveToken === "H_R") { trEl = [98, 176, 2]; trWr = [108, 182, 26]; }
+      else if (this.bossMoveToken === "U") { tlEl = [-58, 114, 6]; tlWr = [-44, 90, 20]; }
+      else if (this.bossStrikeArm === "LEFT") { tlEl = [-70, 196, -14]; tlWr = [-56, 218, -26]; }
+      else { trEl = [68, 202, -10]; trWr = [58, 226, -22]; }
     } else if (this.bossState === "STRIKE" || this.bossState === "PARRY_COUNTER") {
       if (this.bossMoveToken === "H_L" && this.bossState === "STRIKE") { tlEl = [-18, 172, 88]; tlWr = [24, 168, 126]; }
       else if (this.bossMoveToken === "H_R" && this.bossState === "STRIKE") { trEl = [18, 172, 88]; trWr = [-24, 168, 126]; }
@@ -1273,15 +1305,17 @@ export class MahoragaArena3DGame {
       else if (this.bossStrikeArm === "LEFT" && this.bossState === "STRIKE") { tlEl = [-34, 154, 78]; tlWr = [-10, 144, 134]; }
       else { trEl = [36, 152, 76]; trWr = [12, 140, 130]; }
     } else if (this.bossState === "OVERHEAD_TELEGRAPH") {
-      tlEl = [-42, 242, 12]; tlWr = [-22, 282, 28];
-      trEl = [42, 245, 12]; trWr = [22, 285, 28];
+      tRec = -14.0;
+      tlEl = [-42, 248, 10]; tlWr = [-22, 290, 24];
+      trEl = [42, 250, 10]; trWr = [22, 292, 24];
     } else if (this.bossState === "OVERHEAD_SLAM") {
       tlEl = [-24, 112, 82]; tlWr = [-12, 38, 132];
       trEl = [24, 110, 82]; trWr = [12, 35, 135];
     }
 
     const [adaptProg, playerMult] = this._getBossAdaptSpeed();
-    const armRate = 14.0 + (28.0 * Math.min(1.3, playerMult) - 14.0) * adaptProg;
+    const isSnap = this.bossState === "STRIKE" || this.bossState === "OVERHEAD_SLAM" || this.bossState === "PARRY_COUNTER";
+    const armRate = isSnap ? 38.0 : (14.0 + (26.0 * Math.min(1.3, playerMult) - 14.0) * adaptProg);
     const k = 1.0 - Math.exp(-armRate * dt);
     this._bossRecoil += (tRec - this._bossRecoil) * k;
     for (let i = 0; i < 3; i++) {
@@ -1780,6 +1814,64 @@ export class MahoragaArena3DGame {
       ctx.strokeStyle = `rgba(220, 20, 40, ${da})`;
       ctx.lineWidth = 18;
       ctx.strokeRect(0, 0, config.WIDTH, config.HEIGHT);
+    }
+
+    // 2D Shrinking Windup Ring & Peripheral Screen-Edge Danger Arc (visible even through combo VFX)
+    if (!this.calibrating && (this.bossState === "WINDUP" || this.bossState === "OVERHEAD_TELEGRAPH")) {
+      const total = Math.max(0.1, this.bossWindupTotal);
+      const frac = Math.max(0.0, Math.min(1.0, this.bossStateTimer / total));
+      const isOverhead = this.bossState === "OVERHEAD_TELEGRAPH";
+      const isWorld = this.bossAttackType === "WORLD_SLASH";
+      const isGold = this.bossAttackType === "GOLD";
+      const urgent = this.bossStateTimer <= 0.18;
+      const ringCol = urgent ? config.WHITE : (isOverhead || isWorld ? config.CRIMSON : (isGold ? config.GOLD_BRIGHT : config.CYAN));
+
+      const proj = this.camera.project([this.bx, 165, this.bz]);
+      if (proj) {
+        const [sx, sy] = proj;
+        const r = 22 + 70 * frac;
+        ctx.save();
+        ctx.strokeStyle = ringCol;
+        ctx.lineWidth = urgent ? 4.5 : 3.0;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sx, sy, 22, 0, Math.PI * 2);
+        ctx.globalAlpha = 0.35;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.strokeStyle = ringCol;
+      ctx.lineWidth = urgent ? 10 : 6;
+      ctx.globalAlpha = 0.30 + 0.45 * (1.0 - frac);
+      if (isOverhead) {
+        ctx.beginPath();
+        ctx.moveTo(140, 10);
+        ctx.lineTo(config.WIDTH - 140, 10);
+        ctx.stroke();
+      } else if (this.bossStrikeArm === "LEFT") {
+        ctx.beginPath();
+        ctx.moveTo(10, 120);
+        ctx.lineTo(10, config.HEIGHT - 120);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(config.WIDTH - 10, 120);
+        ctx.lineTo(config.WIDTH - 10, config.HEIGHT - 120);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1.0;
+      ctx.textAlign = "center";
+      ctx.font = "bold 16px Consolas";
+      ctx.fillStyle = ringCol;
+      const cue = isOverhead ? "OVERHEAD SLAM — DUCK NOW! [C]"
+        : (isWorld ? "WORLD SLASH — SLIP / DASH!"
+          : (this.bossHyperArmor ? "HYPER ARMOR! DODGE / PARRY!" : (isGold ? "GOLD BLADE — SLIP / PARRY! [F]" : "INCOMING STRIKE — PARRY [F] / SLIP!")));
+      ctx.fillText(cue, config.WIDTH / 2, 134);
+      ctx.restore();
     }
 
     this._drawBar(36, 24, 420, 24, this.playerHp, config.PLAYER_MAX_HP, config.CYAN, `SHADOWBOXER | HITS: ${this.totalHits}`);
