@@ -677,11 +677,17 @@ export class MahoragaArena3DGame {
       this.tracker.popMoves();
     } else {
       const rx = Math.cos(this.pYaw), rz = -Math.sin(this.pYaw);
-      // Only strafe world position on an intentional slip/lean (prevents idle drift)
-      if (Math.abs(snapshot.leanX) >= 0.28) {
-        const effLean = (Math.abs(snapshot.leanX) - 0.28) / 0.72 * Math.sign(snapshot.leanX);
-        this.px += rx * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
-        this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
+      const fx = Math.sin(this.pYaw), fz = Math.cos(this.pYaw);
+      // Responsive head/torso/leg lateral movement
+      if (Math.abs(snapshot.leanX) >= 0.12) {
+        const effLean = ((Math.abs(snapshot.leanX) - 0.12) / 0.88) * Math.sign(snapshot.leanX);
+        this.px += rx * effLean * config.PLAYER_MOVE_SPEED_3D * 0.95 * dt;
+        this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.95 * dt;
+      }
+      // Leg / depth forward-backward movement (Standing Mode)
+      if (Math.abs(snapshot.moveZ || 0) >= 0.12) {
+        this.px += fx * snapshot.moveZ * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
+        this.pz += fz * snapshot.moveZ * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
       }
       this.playerLeanX = snapshot.leanX;
       this._prevSnapshotLeanX = snapshot.leanX;
@@ -1095,7 +1101,7 @@ export class MahoragaArena3DGame {
 
       const cdRate = bossTempo * (this.adapter.predictedMove ? 1.18 : 1.0);
       this.bossAttackCooldown -= dt * cdRate;
-      if (this.bossAttackCooldown <= 0.0 && dist <= 275.0 * config.SWORD_REACH_MULT) {
+      if (this.bossAttackCooldown <= 0.0 && dist <= 315.0) {
         const rep = this.adapter.getReplicatedCombo();
         const windupScale = Math.max(0.38, Math.min(1.08, 1.05 / Math.max(0.55, bossTempo)));
         if (rep.length && !isGuarding && Math.random() < (0.28 + 0.35 * adaptProg)) {
@@ -1129,16 +1135,21 @@ export class MahoragaArena3DGame {
         }
       }
     } else if (this.bossState === "WINDUP") {
-      if (dist > 185.0) {
-        this.bx += (dx / Math.max(1.0, dist)) * cfg.stalk_speed * 0.65 * bossTempo * dt;
-        this.bz += (dz / Math.max(1.0, dist)) * cfg.stalk_speed * 0.65 * bossTempo * dt;
+      if (dist > 170.0) {
+        this.bx += (dx / Math.max(1.0, dist)) * cfg.stalk_speed * 1.15 * bossTempo * dt;
+        this.bz += (dz / Math.max(1.0, dist)) * cfg.stalk_speed * 1.15 * bossTempo * dt;
       }
       this.bossStateTimer -= dt;
       if (this.bossStateTimer <= 0.0) {
         this.bossState = "STRIKE";
         this.bossStateTimer = 0.18;
+        // Forward strike lunge so Mahoraga closes distance and hits reliably
+        if (dist > 90.0) {
+          this.bVx += (dx / Math.max(1.0, dist)) * 320.0;
+          this.bVz += (dz / Math.max(1.0, dist)) * 320.0;
+        }
         const isSword = this.bossAttackType === "GOLD" || this.bossAttackType === "WORLD_SLASH";
-        let reach = isSword ? 260.0 * config.SWORD_REACH_MULT : 255.0;
+        let reach = isSword ? 275.0 * config.SWORD_REACH_MULT : 280.0;
         if (this.bossAttackType === "WORLD_SLASH") {
           reach += 45.0;
           this.crossFlares.push([[this.px, 130 + this.py, this.pz], config.CRIMSON, 0.28, 0.28]);

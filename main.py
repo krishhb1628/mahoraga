@@ -867,10 +867,14 @@ class MahoragaArena3DGame:
             self.tracker.pop_moves()
         else:
             rx, rz = math.cos(self.p_yaw), -math.sin(self.p_yaw)
-            if abs(snapshot.lean_x) >= 0.28:
-                eff_lean = (abs(snapshot.lean_x) - 0.28) / 0.72 * (1.0 if snapshot.lean_x > 0 else -1.0)
-                self.px += rx * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
-                self.pz += rz * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+            fx, fz = math.sin(self.p_yaw), math.cos(self.p_yaw)
+            if abs(snapshot.lean_x) >= 0.12:
+                eff_lean = ((abs(snapshot.lean_x) - 0.12) / 0.88) * (1.0 if snapshot.lean_x > 0 else -1.0)
+                self.px += rx * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.95 * dt
+                self.pz += rz * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.95 * dt
+            if abs(snapshot.move_z) >= 0.12:
+                self.px += fx * snapshot.move_z * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
+                self.pz += fz * snapshot.move_z * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
             self.player_lean_x = snapshot.lean_x
             is_guarding, is_crouching = snapshot.is_guarding, snapshot.is_crouching
             if (
@@ -1243,7 +1247,7 @@ class MahoragaArena3DGame:
 
             cd_rate = boss_tempo * (1.18 if self.adapter.predicted_move else 1.0)
             self.boss_attack_cooldown -= dt * cd_rate
-            if self.boss_attack_cooldown <= 0.0 and dist <= 275.0 * config.SWORD_REACH_MULT:
+            if self.boss_attack_cooldown <= 0.0 and dist <= 315.0:
                 rep_combo = self.adapter.get_replicated_combo()
                 windup_scale = max(0.38, min(1.08, 1.05 / max(0.55, boss_tempo)))
                 if rep_combo and not is_guarding and random.random() < (0.28 + 0.35 * adapt_prog):
@@ -1281,15 +1285,18 @@ class MahoragaArena3DGame:
                         self.boss_state_timer = max(0.52, random.uniform(0.46, 0.60) * windup_scale)
                         self.boss_windup_total = self.boss_state_timer
         elif self.boss_state == "WINDUP":
-            if dist > 185.0:
-                self.bx += (dx / max(1.0, dist)) * cfg["stalk_speed"] * 0.65 * boss_tempo * dt
-                self.bz += (dz / max(1.0, dist)) * cfg["stalk_speed"] * 0.65 * boss_tempo * dt
+            if dist > 170.0:
+                self.bx += (dx / max(1.0, dist)) * cfg["stalk_speed"] * 1.15 * boss_tempo * dt
+                self.bz += (dz / max(1.0, dist)) * cfg["stalk_speed"] * 1.15 * boss_tempo * dt
             self.boss_state_timer -= dt
             if self.boss_state_timer <= 0.0:
                 self.boss_state = "STRIKE"
                 self.boss_state_timer = 0.18
+                if dist > 90.0:
+                    self.b_vx += (dx / max(1.0, dist)) * 320.0
+                    self.b_vz += (dz / max(1.0, dist)) * 320.0
                 is_sword = self.boss_attack_type in ("GOLD", "WORLD_SLASH")
-                reach = (260.0 * config.SWORD_REACH_MULT) if is_sword else 255.0
+                reach = (275.0 * config.SWORD_REACH_MULT) if is_sword else 280.0
                 if self.boss_attack_type == "WORLD_SLASH":
                     reach += 45.0
                     self.cross_flares.append(((self.px, 130.0 + self.py, self.pz), config.CRIMSON, 0.28, 0.28))

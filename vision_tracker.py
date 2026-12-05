@@ -33,6 +33,10 @@ TRACKED_LANDMARKS = (
     "right_wrist",
     "left_hip",
     "right_hip",
+    "left_knee",
+    "right_knee",
+    "left_foot",
+    "right_foot",
 )
 
 
@@ -54,6 +58,7 @@ class PoseSnapshot:
     purple_hold_progress: float = 0.0
     domain_hold_progress: float = 0.0
     both_hands_raised: bool = False
+    move_z: float = 0.0
     landmarks_z: Dict[str, float] = field(default_factory=dict)
 
 
@@ -101,6 +106,8 @@ class VisionTracker:
         self._baseline_nose_x: Optional[float] = None
         self._baseline_nose_y: Optional[float] = None
         self._baseline_torso_x: Optional[float] = None
+        self._baseline_knee_y: Optional[float] = None
+        self._move_z: float = 0.0
         self._baseline_shoulder_width: float = 0.22
         self._baseline_torso_height: float = 0.28
         self._prev_torso_mid_x: Optional[float] = None
@@ -301,6 +308,7 @@ class VisionTracker:
                 purple_hold_progress=min(1.0, self._purple_hold_timer / config.GESTURE_HOLD_TIME),
                 domain_hold_progress=min(1.0, self._domain_hold_timer / config.GESTURE_HOLD_TIME),
                 both_hands_raised=self._both_hands_raised,
+                move_z=self._move_z,
                 landmarks_z=dict(self._smoothed_z),
             )
 
@@ -550,6 +558,7 @@ class VisionTracker:
         else:
             hip_y = shoulder_y + 0.28
         torso_h = max(0.10, hip_y - shoulder_y)
+        knee_y = 0.5 * (sm["left_knee"][1] + sm["right_knee"][1]) if ("left_knee" in sm and "right_knee" in sm) else None
 
         if self._calib_collecting:
             prev = self._calib_last_torso
@@ -563,11 +572,13 @@ class VisionTracker:
                     "torso_x": torso_mid_x,
                     "shoulder_w": shoulder_w,
                     "torso_h": torso_h,
+                    "knee_y": knee_y if knee_y is not None else -1.0,
                     "arm_span": cur_span,
                 })
             else:
                 self._calib_stable = False
             self._lean_x = 0.0
+            self._move_z = 0.0
             self._is_crouching = False
             return
 
@@ -577,12 +588,14 @@ class VisionTracker:
             self._baseline_nose_y = nose[1]
         if self._baseline_torso_x is None:
             self._baseline_torso_x = torso_mid_x
+        if self._baseline_knee_y is None and knee_y is not None:
+            self._baseline_knee_y = knee_y
 
         torso_vel = abs(torso_mid_x - self._prev_torso_mid_x) / dt if self._prev_torso_mid_x is not None else 0.0
         nose_vel = abs(nose[0] - self._prev_nose_x) / dt if self._prev_nose_x is not None else 0.0
         self._prev_torso_mid_x = torso_mid_x
         self._prev_nose_x = nose[0]
-        if torso_vel < 0.030 and nose_vel < 0.035:
+        if torso_vel < 0.025 and nose_vel < 0.028:
             self._still_timer += dt
         else:
             self._still_timer = 0.0
@@ -592,15 +605,16 @@ class VisionTracker:
         self._is_crouching = (nose[1] - self._baseline_nose_y) > crouch_thresh
 
         torso_shift = torso_mid_x - self._baseline_torso_x
-        head_shift = (nose[0] - self._baseline_nose_x) * (0.55 if self._seat_mode else 0.35)
-        norm_lean = (torso_shift + head_shift) / sw
-        deadzone = 0.26 if self._seat_mode else 0.30
+        head_shift = (nose[0] - self._baseline_nose_x) * (1.0 if self._seat_mode else 0.85)
+        primary_shift = head_shift if abs(head_shift) > abs(torso_shift) else torso_shift
+        norm_lean = primary_shift / sw
+        deadzone = 0.16 if self._seat_mode else 0.18
         if abs(norm_lean) <= deadzone:
             target_lean = 0.0
-            if abs(norm_lean) < deadzone * 0.5:
+            if abs(norm_lean) < deadzone * 0.45:
                 self._baseline_torso_x = 0.994 * self._baseline_torso_x + 0.006 * torso_mid_x
                 self._baseline_nose_x = 0.994 * self._baseline_nose_x + 0.006 * nose[0]
-        elif self._still_timer >= 1.8:
+        elif self._still_timer >= 2.8:
             k = 1.0 - math.exp(-3.5 * dt)
             self._baseline_torso_x += (torso_mid_x - self._baseline_torso_x) * k
             self._baseline_nose_x += (nose[0] - self._baseline_nose_x) * k
@@ -608,13 +622,24 @@ class VisionTracker:
         else:
             sign = 1.0 if norm_lean > 0 else -1.0
             excess = abs(norm_lean) - deadzone
-            rng = 0.45 if self._seat_mode else 0.55
+            rng = 0.28 if self._seat_mode else 0.35
             target_lean = sign * min(1.0, excess / rng)
 
         if target_lean == 0.0:
             self._lean_x = 0.0 if abs(self._lean_x) < 0.06 else self._lean_x * 0.55
         else:
             self._lean_x = self._lean_x * 0.55 + target_lean * 0.45
+
+        target_move_z = 0.0
+        if not self._seat_mode:
+            depth_ratio = (shoulder_w - self._baseline_shoulder_width) / sw
+            if abs(depth_ratio) > 0.15:
+                target_move_z = max(-1.0, min(1.0, ((abs(depth_ratio) - 0.15) / 0.25) * (1.0 if depth_ratio > 0 else -1.0)))
+            if "left_knee" in sm and "right_knee" in sm and self._baseline_knee_y is not None:
+                min_knee_y = min(sm["left_knee"][1], sm["right_knee"][1])
+                if (self._baseline_knee_y - min_knee_y) > sw * 0.26:
+                    target_move_z = max(target_move_z, 0.85)
+        self._move_z = (0.0 if abs(self._move_z) < 0.05 else self._move_z * 0.6) if target_move_z == 0.0 else (self._move_z * 0.5 + target_move_z * 0.5)
 
         # High Guard: both wrists held steady near the nose
         near_nose = (

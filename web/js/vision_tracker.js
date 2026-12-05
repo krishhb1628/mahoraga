@@ -10,6 +10,10 @@ const LANDMARK_IDX = {
   right_wrist: 16,
   left_hip: 23,
   right_hip: 24,
+  left_knee: 25,
+  right_knee: 26,
+  left_foot: 27,
+  right_foot: 28,
 };
 
 function computeAngleDeg(a, b, c) {
@@ -38,6 +42,7 @@ export class VisionTracker {
     this._baselineNoseX = null;
     this._baselineNoseY = null;
     this._baselineTorsoX = null;
+    this._baselineKneeY = null;
     this._baselineShoulderWidth = 0.22;
     this._baselineTorsoHeight = 0.28;
     this._armSpan = 0.25;
@@ -61,6 +66,7 @@ export class VisionTracker {
     this._isGuarding = false;
     this._isCrouching = false;
     this._leanX = 0.0;
+    this._moveZ = 0.0;
     this._prevTorsoMidX = null;
     this._prevNoseX = null;
     this._stillTimer = 0.0;
@@ -120,6 +126,8 @@ export class VisionTracker {
       this._baselineShoulderWidth = Math.max(0.10, median(this._calibSamples.map((s) => s.shoulderW)));
       const th = median(this._calibSamples.map((s) => s.torsoH));
       if (th != null && th > 0.08) this._baselineTorsoHeight = th;
+      const ky = median(this._calibSamples.filter((s) => s.kneeY != null).map((s) => s.kneeY));
+      if (ky != null) this._baselineKneeY = ky;
       const as = median(this._calibSamples.map((s) => s.armSpan));
       if (as != null && as > 0.10) this._armSpan = as;
       this._bodyMarked = true;
@@ -129,6 +137,7 @@ export class VisionTracker {
     this._calibSamples.length = 0;
     this._isCrouching = false;
     this._leanX = 0.0;
+    this._moveZ = 0.0;
     this._stillTimer = 0.0;
     this._leftWristHist.length = 0;
     this._rightWristHist.length = 0;
@@ -191,6 +200,7 @@ export class VisionTracker {
       isGuarding: this._isGuarding,
       isCrouching: this._isCrouching,
       leanX: this._leanX,
+      moveZ: this._moveZ,
       leftElbowAngle: this._leftElbowAngle,
       rightElbowAngle: this._rightElbowAngle,
       poseDetected: this.poseDetected,
@@ -299,7 +309,7 @@ export class VisionTracker {
 
     if (res.landmarks && res.landmarks.length > 0) {
       const lms = res.landmarks[0];
-      const conns = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24]];
+      const conns = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
       ctx.strokeStyle = this._calibCollecting ? "#ffbe30" : "#00e5ff";
       ctx.lineWidth = 2;
       for (const [a, b] of conns) {
@@ -367,6 +377,7 @@ export class VisionTracker {
     const curSpan = Math.max(dist2d(lSh, lWr), dist2d(rSh, rWr));
     const hipY = (sm.left_hip && sm.right_hip) ? 0.5 * (sm.left_hip[1] + sm.right_hip[1]) : (shoulderY + 0.28);
     const torsoH = Math.max(0.10, hipY - shoulderY);
+    const kneeY = (sm.left_knee && sm.right_knee) ? 0.5 * (sm.left_knee[1] + sm.right_knee[1]) : null;
 
     // Body-Mark Calibration sample collection (wait for steady neutral stance)
     if (this._calibCollecting) {
@@ -381,12 +392,14 @@ export class VisionTracker {
           torsoX: torsoMidX,
           shoulderW,
           torsoH,
+          kneeY,
           armSpan: curSpan,
         });
       } else {
         this._calibStable = false;
       }
       this._leanX = 0.0;
+      this._moveZ = 0.0;
       this._isCrouching = false;
       return;
     }
@@ -394,14 +407,15 @@ export class VisionTracker {
     if (this._baselineNoseX === null) this._baselineNoseX = nose[0];
     if (this._baselineNoseY === null) this._baselineNoseY = nose[1];
     if (this._baselineTorsoX === null) this._baselineTorsoX = torsoMidX;
+    if (this._baselineKneeY === null && kneeY !== null) this._baselineKneeY = kneeY;
 
-    // Track if BOTH torso and head are stationary; after 1.8s of stillness,
+    // Track if BOTH torso and head are stationary; after 2.8s of stillness,
     // smoothly recenter both baselines so angled posture never causes constant drift.
     const torsoVel = this._prevTorsoMidX !== null ? Math.abs(torsoMidX - this._prevTorsoMidX) / dt : 0.0;
     const noseVel = this._prevNoseX !== null ? Math.abs(nose[0] - this._prevNoseX) / dt : 0.0;
     this._prevTorsoMidX = torsoMidX;
     this._prevNoseX = nose[0];
-    if (torsoVel < 0.030 && noseVel < 0.035) {
+    if (torsoVel < 0.025 && noseVel < 0.028) {
       this._stillTimer += dt;
     } else {
       this._stillTimer = 0.0;
@@ -411,19 +425,20 @@ export class VisionTracker {
     const crouchThresh = Math.max(0.05, sw * 0.36 * (this._seatMode ? 0.70 : 1.0));
     this._isCrouching = (nose[1] - this._baselineNoseY) > crouchThresh;
 
-    // Measure torso & head shifts relative to their OWN calibrated baselines (zero bias!)
+    // Responsive head-tilt + torso/hip lateral movement
     const torsoShift = torsoMidX - this._baselineTorsoX;
-    const headShift = (nose[0] - this._baselineNoseX) * (this._seatMode ? 0.55 : 0.35);
-    const normLean = (torsoShift + headShift) / sw;
-    const deadzone = this._seatMode ? 0.26 : 0.30;
+    const headShift = (nose[0] - this._baselineNoseX) * (this._seatMode ? 1.0 : 0.85);
+    const primaryShift = Math.abs(headShift) > Math.abs(torsoShift) ? headShift : torsoShift;
+    const normLean = primaryShift / sw;
+    const deadzone = this._seatMode ? 0.16 : 0.18;
     let targetLean = 0.0;
     if (Math.abs(normLean) <= deadzone) {
       targetLean = 0.0;
-      if (Math.abs(normLean) < deadzone * 0.5) {
+      if (Math.abs(normLean) < deadzone * 0.45) {
         this._baselineTorsoX = 0.994 * this._baselineTorsoX + 0.006 * torsoMidX;
         this._baselineNoseX = 0.994 * this._baselineNoseX + 0.006 * nose[0];
       }
-    } else if (this._stillTimer >= 1.8) {
+    } else if (this._stillTimer >= 2.8) {
       const k = 1.0 - Math.exp(-3.5 * dt);
       this._baselineTorsoX += (torsoMidX - this._baselineTorsoX) * k;
       this._baselineNoseX += (nose[0] - this._baselineNoseX) * k;
@@ -431,7 +446,7 @@ export class VisionTracker {
     } else {
       const sign = normLean > 0 ? 1 : -1;
       const excess = Math.abs(normLean) - deadzone;
-      const range = this._seatMode ? 0.45 : 0.55;
+      const range = this._seatMode ? 0.28 : 0.35;
       targetLean = sign * Math.min(1.0, excess / range);
     }
     if (targetLean === 0.0) {
@@ -439,6 +454,22 @@ export class VisionTracker {
     } else {
       this._leanX = this._leanX * 0.55 + targetLean * 0.45;
     }
+
+    // Leg-driven & depth-driven forward/back movement (Standing Mode)
+    let targetMoveZ = 0.0;
+    if (!this._seatMode) {
+      const depthRatio = (shoulderW - this._baselineShoulderWidth) / sw;
+      if (Math.abs(depthRatio) > 0.15) {
+        targetMoveZ = Math.max(-1.0, Math.min(1.0, (Math.abs(depthRatio) - 0.15) / 0.25 * Math.sign(depthRatio)));
+      }
+      if (sm.left_knee && sm.right_knee && this._baselineKneeY !== null) {
+        const minKneeY = Math.min(sm.left_knee[1], sm.right_knee[1]);
+        if ((this._baselineKneeY - minKneeY) > sw * 0.26) {
+          targetMoveZ = Math.max(targetMoveZ, 0.85);
+        }
+      }
+    }
+    this._moveZ = targetMoveZ === 0.0 ? (Math.abs(this._moveZ) < 0.05 ? 0.0 : this._moveZ * 0.6) : (this._moveZ * 0.5 + targetMoveZ * 0.5);
 
     this._isGuarding = dist2d(lWr, nose) < config.GUARD_NOSE_DIST && dist2d(rWr, nose) < config.GUARD_NOSE_DIST;
 
