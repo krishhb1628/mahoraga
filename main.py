@@ -175,6 +175,10 @@ class MahoragaArena3DGame:
         self._btn_dash_rect = pygame.Rect(config.WIDTH - 244, 150, 214, 24)
         self._btn_bf_rect = pygame.Rect(config.WIDTH - 244, 178, 214, 24)
         self._btn_guide_rect = pygame.Rect(config.WIDTH - 244, 206, 214, 24)
+        self.on_title_screen = True
+        self._btn_start_rect = pygame.Rect(config.WIDTH // 2 - 190, 530, 380, 52)
+        self._btn_intro_seat_rect = pygame.Rect(config.WIDTH // 2 - 210, 482, 200, 30)
+        self._btn_intro_mode_rect = pygame.Rect(config.WIDTH // 2 + 10, 482, 200, 30)
         self.profile_calibrated = self._load_calib_profile()
         self.leaderboard = self._load_leaderboard()
 
@@ -430,7 +434,16 @@ class MahoragaArena3DGame:
                 elif event.type == pygame.KEYDOWN:
                     running = self._handle_keydown(event.key)
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    if self._btn_seat_rect.collidepoint(event.pos):
+                    if self.on_title_screen:
+                        if self._btn_start_rect.collidepoint(event.pos):
+                            self._start_from_title()
+                        elif self._btn_intro_seat_rect.collidepoint(event.pos):
+                            self._toggle_seat_mode()
+                        elif self._btn_intro_mode_rect.collidepoint(event.pos):
+                            self.keyboard_mode = not self.keyboard_mode
+                        else:
+                            self.dragging_mouse = True
+                    elif self._btn_seat_rect.collidepoint(event.pos):
                         self._toggle_seat_mode()
                     elif self._btn_cleave_rect.collidepoint(event.pos):
                         self._trigger_cursed_cleave()
@@ -460,7 +473,11 @@ class MahoragaArena3DGame:
                     self.adapt_banner_text = snapshot.status_message.upper()
                     self.adapt_banner_timer = 3.5
 
-            if self.hitstop_timer > 0.0:
+            if self.on_title_screen:
+                self.camera.yaw += 0.22 * dt
+                self._update_visuals_only(dt)
+                self.tracker.pop_moves()
+            elif self.hitstop_timer > 0.0:
                 self.hitstop_timer = max(0.0, self.hitstop_timer - dt)
                 self.camera.update_cinematics(dt)
             elif self.match_over is None:
@@ -488,9 +505,27 @@ class MahoragaArena3DGame:
         pygame.quit()
         sys.exit(0)
 
+    def _start_from_title(self) -> None:
+        if not self.on_title_screen:
+            return
+        self.on_title_screen = False
+        self.tracker.pop_moves()
+        self.reset_match()
+
     def _handle_keydown(self, key: int) -> bool:
         if key == pygame.K_ESCAPE:
             return False
+        if self.on_title_screen:
+            if key in (pygame.K_RETURN, pygame.K_SPACE):
+                self._start_from_title()
+                return True
+            if key == pygame.K_z:
+                self._toggle_seat_mode()
+                return True
+            if key == pygame.K_TAB:
+                self.keyboard_mode = not self.keyboard_mode
+                return True
+            return True
         if key == pygame.K_TAB:
             self.keyboard_mode = not self.keyboard_mode
             self.adapt_banner_text = f"SWITCHED TO {'KEYBOARD' if self.keyboard_mode else 'WEBCAM'} MODE"
@@ -1639,11 +1674,14 @@ class MahoragaArena3DGame:
 
         self.dq.flush(self.screen)
         self.particle_sys.render(self.screen, self.camera)
-        self._draw_hud(snapshot)
-        if self.calibrating:
-            self._draw_calibration_overlay()
-        if self.match_over is not None:
-            self._draw_match_over_overlay()
+        if self.on_title_screen:
+            self._draw_title_screen(snapshot)
+        else:
+            self._draw_hud(snapshot)
+            if self.calibrating:
+                self._draw_calibration_overlay()
+            if self.match_over is not None:
+                self._draw_match_over_overlay()
         pygame.display.flip()
 
     def _queue_player(self, snapshot: PoseSnapshot) -> None:
@@ -2174,6 +2212,94 @@ class MahoragaArena3DGame:
         )
         for i, (col, txt) in enumerate(rows):
             self.screen.blit(self.font_xs.render(txt, True, col), (x + 18, y + 48 + i * 24))
+
+    def _draw_title_screen(self, snapshot: PoseSnapshot) -> None:
+        backdrop = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
+        backdrop.fill((6, 9, 16, 184))
+        self.screen.blit(backdrop, (0, 0))
+
+        w, h = 780, 548
+        x, y = config.WIDTH // 2 - w // 2, 52
+        panel = pygame.Surface((w, h), pygame.SRCALPHA)
+        panel.fill((10, 14, 24, 240))
+        self.screen.blit(panel, (x, y))
+        pygame.draw.rect(self.screen, config.GOLD_BRIGHT, (x, y, w, h), 2, border_radius=8)
+
+        title = self.font_md.render("MAHORAGA: ADAPTIVE SHADOWBOXING ARENA", True, config.GOLD_BRIGHT)
+        self.screen.blit(title, (config.WIDTH // 2 - title.get_width() // 2, y + 16))
+        sub = self.font_xs.render("3D Motion-Capture & Keyboard Boss Combat  |  Read the Rules Before Calibration", True, config.CYAN)
+        self.screen.blit(sub, (config.WIDTH // 2 - sub.get_width() // 2, y + 46))
+        pygame.draw.line(self.screen, (38, 50, 77), (x + 28, y + 70), (x + w - 28, y + 70), 1)
+
+        lx = x + 32
+        cy = y + 84
+        self.screen.blit(self.font_sm.render("1. RULES & HOW TO PLAY", True, config.GOLD_BRIGHT), (lx, cy))
+        cy += 22
+        rules = (
+            "- Step 1 (Calibration): After clicking Start, stand in frame for 2s to lock your neutral pose.",
+            "- Step 2 (Combat): Land punches & Cursed Techniques while dodging Mahoraga's telegraphed strikes.",
+            "- Adaptation Wheel: Repeating the same attack fills Mahoraga's 8-spoke wheel -> switch moves!",
+            "- Red Wireframe / Ring = Mahoraga is attacking -> Guard, Parry, Slip, or Duck before impact!",
+        )
+        for line in rules:
+            self.screen.blit(self.font_xs.render(line, True, (220, 227, 242)), (lx + 8, cy))
+            cy += 18
+
+        cy += 8
+        self.screen.blit(self.font_sm.render("2. MOVEMENT & DEFENSE (WEBCAM + KEYBOARD)", True, (50, 235, 130)), (lx, cy))
+        cy += 22
+        move_rows = (
+            "- Move L/R/Fwd/Back: Lean or step in frame, tilt head L/R, or use [W/A/S/D] (Seat Mode: upper-body)",
+            "- High-Step / Footwork: Lift knees to dash & close distance  |  [Shift] Dash  |  [C] Duck",
+            "- Guard / Perfect Parry: Raise both hands near nose/face or hold [F] right as Mahoraga strikes",
+        )
+        for line in move_rows:
+            self.screen.blit(self.font_xs.render(line, True, (220, 227, 242)), (lx + 8, cy))
+            cy += 18
+
+        cy += 8
+        self.screen.blit(self.font_sm.render("3. ATTACKS & CURSED TECHNIQUES", True, config.VIOLET), (lx, cy))
+        cy += 22
+        tech_rows = (
+            "- Punches: Jab/Cross/Hook/Uppercut (or [J] [K] [L] [I] [U])  |  Chain 3-4 hits for Combos!",
+            "- Black Flash [B]: 2-Hand Forward Thrust (40 EN)  |  Cursed Cleave [G]: Horizontal Slash (30 EN)",
+            "- Hollow Purple [Y]: Lift ONLY ONE Arm Up for 0.8s (80 EN)  |  Domain [T]: Both Hands High 0.8s",
+        )
+        for line in tech_rows:
+            self.screen.blit(self.font_xs.render(line, True, (220, 227, 242)), (lx + 8, cy))
+            cy += 18
+
+        if snapshot.camera_initializing:
+            cam_msg = "Camera Status: Initializing webcam..."
+            cam_col = config.GOLD
+        elif snapshot.camera_available:
+            cam_msg = f"Camera Status: READY ({'Pose Detected' if snapshot.pose_detected else 'Waiting for pose'})"
+            cam_col = (50, 235, 130)
+        else:
+            cam_msg = f"Camera Status: {snapshot.status_message or 'Unavailable (Keyboard Mode ready)'}"
+            cam_col = config.GOLD
+        cam_surf = self.font_xs.render(cam_msg, True, cam_col)
+        self.screen.blit(cam_surf, (config.WIDTH // 2 - cam_surf.get_width() // 2, self._btn_intro_seat_rect.y - 22))
+
+        intro_btns = (
+            (self._btn_intro_seat_rect, f"[Z] SEAT MODE: {'ON' if self.seat_mode else 'OFF'}", (50, 235, 130) if self.seat_mode else config.CYAN),
+            (self._btn_intro_mode_rect, f"[TAB] INPUT: {'KEYBOARD' if self.keyboard_mode else 'WEBCAM'}", config.GOLD if self.keyboard_mode else (50, 235, 130)),
+        )
+        for rect, label, col in intro_btns:
+            pygame.draw.rect(self.screen, (14, 20, 36), rect, border_radius=5)
+            pygame.draw.rect(self.screen, col, rect, 2, border_radius=5)
+            lbl_s = self.font_xs.render(label, True, col)
+            self.screen.blit(lbl_s, (rect.x + rect.w // 2 - lbl_s.get_width() // 2, rect.y + 7))
+
+        sb = self._btn_start_rect
+        pygame.draw.rect(self.screen, (22, 36, 28), sb, border_radius=6)
+        pygame.draw.rect(self.screen, (50, 235, 130), sb, 2, border_radius=6)
+        start_label = "START COMBAT (KEYBOARD)" if self.keyboard_mode else "START & CALIBRATE CAMERA"
+        start_s = self.font_sm.render(start_label, True, (50, 235, 130))
+        self.screen.blit(start_s, (sb.x + sb.w // 2 - start_s.get_width() // 2, sb.y + 15))
+
+        hint_s = self.font_xs.render("Click START or press [ENTER] / [SPACE] to begin", True, (145, 155, 175))
+        self.screen.blit(hint_s, (config.WIDTH // 2 - hint_s.get_width() // 2, sb.y + sb.h + 10))
 
     def _draw_calibration_overlay(self) -> None:
         if self.calib_phase == "MARK_BODY":

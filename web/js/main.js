@@ -55,6 +55,10 @@ export class MahoragaArena3DGame {
     this._btnSoundRect = { x: config.WIDTH - 244, y: 206, w: 214, h: 24 };
     this._btnGuideRect = { x: config.WIDTH - 244, y: 234, w: 214, h: 24 };
     this._btnModeRect = { x: config.WIDTH / 2 - 150, y: 14, w: 300, h: 22 };
+    this._btnStartRect = { x: config.WIDTH / 2 - 190, y: 530, w: 380, h: 52 };
+    this._btnIntroSeatRect = { x: config.WIDTH / 2 - 210, y: 482, w: 200, h: 30 };
+    this._btnIntroModeRect = { x: config.WIDTH / 2 + 10, y: 482, w: 200, h: 30 };
+    this.onTitleScreen = true;
 
     this.keys = new Set();
     this.profileCalibrated = this._loadCalibProfile();
@@ -266,7 +270,16 @@ export class MahoragaArena3DGame {
 
     this.canvas.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
+      this.sound.unlock();
       const pt = this._canvasPos(e);
+      if (this.onTitleScreen) {
+        if (this._inRect(pt, this._btnStartRect)) this._startFromTitle();
+        else if (this._inRect(pt, this._btnIntroSeatRect)) this._toggleSeatMode();
+        else if (this._inRect(pt, this._btnIntroModeRect)) {
+          this.keyboardMode = !this.keyboardMode;
+        }
+        return;
+      }
       if (this._inRect(pt, this._btnSeatRect)) this._toggleSeatMode();
       else if (this._inRect(pt, this._btnCleaveRect)) this._triggerCursedCleave();
       else if (this._inRect(pt, this._btnDashRect)) this._triggerShadowDash();
@@ -309,7 +322,30 @@ export class MahoragaArena3DGame {
     this.adaptBannerTimer = 2.0;
   }
 
+  _startFromTitle() {
+    this.sound.unlock();
+    this.sound.play("mimic_chime");
+    this.onTitleScreen = false;
+    this.tracker.popMoves();
+    if (!this.keyboardMode && this.sandboxMode === "BOSS FIGHT") {
+      this.calibrating = true;
+      this.calibPhase = "MARK_BODY";
+      this.calibrationTimer = config.CALIBRATION_DURATION;
+      this.calibDone = { JAB: false, HOOK: false, UPPER: false, GUARD: false };
+      this.tracker.beginBodyMark();
+    } else {
+      this.calibrating = false;
+    }
+  }
+
   _handleKeyDown(code) {
+    this.sound.unlock();
+    if (this.onTitleScreen) {
+      if (code === "Enter" || code === "Space") { this._startFromTitle(); return; }
+      if (code === "KeyZ") { this._toggleSeatMode(); return; }
+      if (code === "Tab") { this.keyboardMode = !this.keyboardMode; return; }
+      return;
+    }
     if (code === "Tab") {
       this.keyboardMode = !this.keyboardMode;
       this.adaptBannerText = `SWITCHED TO ${this.keyboardMode ? "KEYBOARD" : "WEBCAM"} MODE`;
@@ -419,6 +455,12 @@ export class MahoragaArena3DGame {
     if (this.hitstopTimer > 0.0) {
       this.hitstopTimer = Math.max(0.0, this.hitstopTimer - dt);
       this.camera.updateCinematics(dt);
+    } else if (this.onTitleScreen) {
+      this.elapsed += dt;
+      this.camera.yaw += 0.22 * dt;
+      this.camera.target = [0, 105, 0];
+      this._updateVisualsOnly(dt);
+      this.tracker.popMoves();
     } else if (this.matchOver === null) {
       if (this.calibrating) {
         this._updateCalibration(dt, snapshot);
@@ -1487,6 +1529,10 @@ export class MahoragaArena3DGame {
 
     this.dq.flush(this.ctx);
     this.particleSys.render(this.ctx, this.camera);
+    if (this.onTitleScreen) {
+      this._drawTitleScreen(snapshot);
+      return;
+    }
     this._drawHud(snapshot);
     if (this.calibrating) this._drawCalibrationOverlay(snapshot);
     if (this.matchOver !== null) this._drawMatchOverOverlay();
@@ -2053,6 +2099,142 @@ export class MahoragaArena3DGame {
     ctx.textAlign = "center";
     ctx.fillStyle = config.GRAY;
     ctx.fillText("Press [?] or click [?] MOVES & COMBOS to close", x + w / 2, y + h - 14);
+  }
+
+  _drawTitleScreen(snapshot) {
+    const ctx = this.ctx;
+    ctx.fillStyle = "rgba(6, 9, 16, 0.72)";
+    ctx.fillRect(0, 0, config.WIDTH, config.HEIGHT);
+
+    const w = 780;
+    const h = 548;
+    const x = config.WIDTH / 2 - w / 2;
+    const y = 52;
+
+    ctx.fillStyle = "rgba(10, 14, 24, 0.94)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = config.GOLD_BRIGHT;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+
+    ctx.textAlign = "center";
+    ctx.font = "bold 24px Consolas";
+    ctx.fillStyle = config.GOLD_BRIGHT;
+    ctx.fillText("MAHORAGA: ADAPTIVE SHADOWBOXING ARENA", config.WIDTH / 2, y + 38);
+
+    ctx.font = "13px Consolas";
+    ctx.fillStyle = config.CYAN;
+    ctx.fillText("3D Motion-Capture & Keyboard Boss Combat  |  Read the Rules Before Calibration", config.WIDTH / 2, y + 60);
+
+    ctx.strokeStyle = "#26324d";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 28, y + 74);
+    ctx.lineTo(x + w - 28, y + 74);
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    const lx = x + 32;
+    let cy = y + 98;
+
+    ctx.font = "bold 14px Consolas";
+    ctx.fillStyle = config.GOLD_BRIGHT;
+    ctx.fillText("1. RULES & HOW TO PLAY", lx, cy);
+    cy += 20;
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = "#dce3f2";
+    const rules = [
+      "- Step 1 (Calibration): After clicking Start, stand in frame for 2s to lock your neutral pose.",
+      "- Step 2 (Combat): Land punches & Cursed Techniques while dodging Mahoraga's telegraphed strikes.",
+      "- Adaptation Wheel: Repeating the same attack fills Mahoraga's 8-spoke wheel -> switch moves & combos!",
+      "- Red Wireframe / Ring = Mahoraga is attacking -> Guard, Parry, Slip, or Duck before impact!",
+    ];
+    for (const line of rules) {
+      ctx.fillText(line, lx + 8, cy);
+      cy += 18;
+    }
+
+    cy += 10;
+    ctx.font = "bold 14px Consolas";
+    ctx.fillStyle = "#32eb82";
+    ctx.fillText("2. MOVEMENT & DEFENSE (WEBCAM + KEYBOARD)", lx, cy);
+    cy += 20;
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = "#dce3f2";
+    const moveRows = [
+      "- Move Left/Right/Fwd/Back: Lean or step in frame, tilt head L/R, or use [W/A/S/D] (Seat Mode: upper-body)",
+      "- High-Step / Footwork: Lift knees to dash & close distance  |  [E] Dash  |  [C] Duck",
+      "- Guard / Perfect Parry: Raise both hands near nose/face or hold [F] right as Mahoraga strikes",
+    ];
+    for (const line of moveRows) {
+      ctx.fillText(line, lx + 8, cy);
+      cy += 18;
+    }
+
+    cy += 10;
+    ctx.font = "bold 14px Consolas";
+    ctx.fillStyle = config.VIOLET;
+    ctx.fillText("3. ATTACKS & CURSED TECHNIQUES", lx, cy);
+    cy += 20;
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = "#dce3f2";
+    const techRows = [
+      "- Punches: Jab/Cross/Hook/Uppercut (or [J] [K] [L] [I] [U])  |  Chain 3-4 hits for Combos!",
+      "- Black Flash [B]: 2-Hand Forward Thrust (40 EN)  |  Cursed Cleave [G]: Horizontal Slash (30 EN)",
+      "- Hollow Purple [Y]: Lift ONLY ONE Arm Up for 0.8s (80 EN)  |  Domain [T]: Both Hands High 0.8s",
+    ];
+    for (const line of techRows) {
+      ctx.fillText(line, lx + 8, cy);
+      cy += 18;
+    }
+
+    ctx.textAlign = "center";
+    ctx.font = "12px Consolas";
+    const camMsg = snapshot.cameraInitializing
+      ? "Camera Status: Initializing webcam..."
+      : snapshot.cameraAvailable
+        ? `Camera Status: READY (${snapshot.poseDetected ? "Pose Detected" : "Waiting for pose"})`
+        : `Camera Status: ${snapshot.statusMessage || "Unavailable (Keyboard Mode ready)"}`;
+    ctx.fillStyle = snapshot.cameraAvailable ? "#32eb82" : config.GOLD;
+    ctx.fillText(camMsg, config.WIDTH / 2, this._btnIntroSeatRect.y - 16);
+
+    const introBtns = [
+      [
+        this._btnIntroSeatRect,
+        `[Z] SEAT MODE: ${this.seatMode ? "ON" : "OFF"}`,
+        this.seatMode ? "#32eb82" : config.CYAN,
+      ],
+      [
+        this._btnIntroModeRect,
+        `[TAB] INPUT: ${this.keyboardMode ? "KEYBOARD" : "WEBCAM"}`,
+        this.keyboardMode ? config.GOLD : "#32eb82",
+      ],
+    ];
+    for (const [rect, label, col] of introBtns) {
+      ctx.fillStyle = "#0e1424";
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+      ctx.font = "bold 12px Consolas";
+      ctx.fillStyle = col;
+      ctx.fillText(label, rect.x + rect.w / 2, rect.y + 19);
+    }
+
+    const sb = this._btnStartRect;
+    ctx.fillStyle = "#16241c";
+    ctx.fillRect(sb.x, sb.y, sb.w, sb.h);
+    ctx.strokeStyle = "#32eb82";
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(sb.x, sb.y, sb.w, sb.h);
+    ctx.font = "bold 18px Consolas";
+    ctx.fillStyle = "#32eb82";
+    const startLabel = this.keyboardMode ? "START COMBAT (KEYBOARD)" : "START & CALIBRATE CAMERA";
+    ctx.fillText(startLabel, sb.x + sb.w / 2, sb.y + 33);
+
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = "#919baf";
+    ctx.fillText("Click START or press [ENTER] / [SPACE] to begin", config.WIDTH / 2, sb.y + sb.h + 18);
   }
 
   _drawCalibrationOverlay(snapshot) {
