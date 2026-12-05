@@ -125,7 +125,7 @@ export class MahoragaArena3DGame {
       this.levelIdx = 0;
       this.totalHits = 0;
     }
-    this.adapter.reset(false);
+    this.adapter.reset(!keepProgression);
     const cfg = this.levelCfg;
     this.adapter.configureLevel(cfg.max_res, cfg.res_gain);
 

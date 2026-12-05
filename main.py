@@ -281,7 +281,7 @@ class MahoragaArena3DGame:
         if not keep_progression:
             self.level_idx = 0
             self.total_hits = 0
-        self.adapter.reset(clear_memory=False)
+        self.adapter.reset(clear_memory=not keep_progression)
         cfg = self.level_cfg
         self.adapter.configure_level(cfg["max_res"], cfg["res_gain"])
 
