@@ -4,7 +4,7 @@ import { CinematicCamera, DrawQueue3D, ParticleSystem, rgba } from "./renderer_3
 import { SoundSynth } from "./sound_synth.js";
 import { VisionTracker } from "./vision_tracker.js";
 
-const CALIB_KEY = "calib_profile_v2";
+const CALIB_KEY = "calib_profile_v3";
 const LEADERBOARD_KEY = "mahoraga_leaderboard_v1";
 
 const MODES = ["BOSS FIGHT", "TRAINING SANDBOX", "TARGET RANGE", "OVERDRIVE POWER", "ENDLESS SURVIVAL"];
@@ -79,7 +79,7 @@ export class MahoragaArena3DGame {
       if (!raw) return false;
       const d = JSON.parse(raw);
       if (d.calibrated) {
-        this.tracker.setBaseline(d.baseline_nose_y, d.baseline_torso_x, d.arm_span, d.shoulder_width, d.torso_height);
+        this.tracker.setBaseline(d.baseline_nose_y, d.baseline_torso_x, d.arm_span, d.shoulder_width, d.torso_height, d.baseline_nose_x);
         return true;
       }
     } catch {}
@@ -678,8 +678,8 @@ export class MahoragaArena3DGame {
     } else {
       const rx = Math.cos(this.pYaw), rz = -Math.sin(this.pYaw);
       // Only strafe world position on an intentional slip/lean (prevents idle drift)
-      if (Math.abs(snapshot.leanX) >= 0.20) {
-        const effLean = (Math.abs(snapshot.leanX) - 0.20) / 0.80 * Math.sign(snapshot.leanX);
+      if (Math.abs(snapshot.leanX) >= 0.28) {
+        const effLean = (Math.abs(snapshot.leanX) - 0.28) / 0.72 * Math.sign(snapshot.leanX);
         this.px += rx * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
         this.pz += rz * effLean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt;
       }

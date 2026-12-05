@@ -185,13 +185,14 @@ class MahoragaArena3DGame:
             if os.path.isfile(CALIB_PROFILE_FILE):
                 with open(CALIB_PROFILE_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if data.get("calibrated", False):
+                if data.get("calibrated", False) and data.get("baseline_nose_x") is not None:
                     self.tracker.set_baseline(
                         data.get("baseline_nose_y"),
                         data.get("baseline_torso_x"),
                         data.get("arm_span"),
                         data.get("shoulder_width"),
                         data.get("torso_height"),
+                        data.get("baseline_nose_x"),
                     )
                     return True
         except (OSError, ValueError, TypeError):
@@ -206,8 +207,11 @@ class MahoragaArena3DGame:
                 json.dump(
                     {
                         "calibrated": True,
+                        "baseline_nose_x": base.get("baseline_nose_x"),
                         "baseline_nose_y": base.get("baseline_nose_y"),
                         "baseline_torso_x": base.get("baseline_torso_x"),
+                        "shoulder_width": base.get("shoulder_width"),
+                        "torso_height": base.get("torso_height"),
                         "arm_span": base.get("arm_span"),
                         "saved_at": time.time(),
                     },
@@ -863,8 +867,8 @@ class MahoragaArena3DGame:
             self.tracker.pop_moves()
         else:
             rx, rz = math.cos(self.p_yaw), -math.sin(self.p_yaw)
-            if abs(snapshot.lean_x) >= 0.20:
-                eff_lean = (abs(snapshot.lean_x) - 0.20) / 0.80 * (1.0 if snapshot.lean_x > 0 else -1.0)
+            if abs(snapshot.lean_x) >= 0.28:
+                eff_lean = (abs(snapshot.lean_x) - 0.28) / 0.72 * (1.0 if snapshot.lean_x > 0 else -1.0)
                 self.px += rx * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
                 self.pz += rz * eff_lean * config.PLAYER_MOVE_SPEED_3D * 0.85 * dt
             self.player_lean_x = snapshot.lean_x

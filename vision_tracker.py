@@ -98,15 +98,17 @@ class VisionTracker:
         self._prev_time: float = time.perf_counter()
 
         # Calibration baselines (auto-set on first valid pose, resettable with R/P)
+        self._baseline_nose_x: Optional[float] = None
         self._baseline_nose_y: Optional[float] = None
         self._baseline_torso_x: Optional[float] = None
         self._baseline_shoulder_width: float = 0.22
         self._baseline_torso_height: float = 0.28
         self._prev_torso_mid_x: Optional[float] = None
+        self._prev_nose_x: Optional[float] = None
         self._still_timer: float = 0.0
         self._calib_collecting: bool = False
         self._calib_samples: List[Dict[str, float]] = []
-        self._calib_target_samples: int = 32
+        self._calib_target_samples: int = 36
         self._calib_last_torso: Optional[Tuple[float, float]] = None
         self._calib_stable: bool = False
 
@@ -186,6 +188,7 @@ class VisionTracker:
                     mid = len(vals) // 2
                     return vals[mid] if len(vals) % 2 else 0.5 * (vals[mid - 1] + vals[mid])
 
+                self._baseline_nose_x = _med("nose_x")
                 self._baseline_nose_y = _med("nose_y")
                 self._baseline_torso_x = _med("torso_x")
                 self._baseline_shoulder_width = max(0.10, _med("shoulder_w"))
@@ -197,6 +200,7 @@ class VisionTracker:
                     self._arm_span = arm_s
             else:
                 if "nose" in self._smoothed:
+                    self._baseline_nose_x = self._smoothed["nose"][0]
                     self._baseline_nose_y = self._smoothed["nose"][1]
                 if "left_shoulder" in self._smoothed and "right_shoulder" in self._smoothed:
                     self._baseline_torso_x = 0.5 * (self._smoothed["left_shoulder"][0] + self._smoothed["right_shoulder"][0])
@@ -213,8 +217,10 @@ class VisionTracker:
         """Reset standing/seated baseline to the current smoothed nose and torso center."""
         with self._lock:
             if "nose" in self._smoothed:
+                self._baseline_nose_x = self._smoothed["nose"][0]
                 self._baseline_nose_y = self._smoothed["nose"][1]
             else:
+                self._baseline_nose_x = None
                 self._baseline_nose_y = None
             if "left_shoulder" in self._smoothed and "right_shoulder" in self._smoothed:
                 self._baseline_torso_x = 0.5 * (
@@ -235,6 +241,7 @@ class VisionTracker:
     def get_baseline(self) -> Dict[str, Optional[float]]:
         with self._lock:
             return {
+                "baseline_nose_x": self._baseline_nose_x,
                 "baseline_nose_y": self._baseline_nose_y,
                 "baseline_torso_x": self._baseline_torso_x,
                 "shoulder_width": self._baseline_shoulder_width,
@@ -249,8 +256,11 @@ class VisionTracker:
         arm_span: Optional[float] = None,
         shoulder_width: Optional[float] = None,
         torso_height: Optional[float] = None,
+        nose_x: Optional[float] = None,
     ) -> None:
         with self._lock:
+            if nose_x is not None:
+                self._baseline_nose_x = float(nose_x)
             if nose_y is not None:
                 self._baseline_nose_y = float(nose_y)
             if torso_x is not None:
@@ -545,9 +555,10 @@ class VisionTracker:
             prev = self._calib_last_torso
             delta = math.hypot(torso_mid_x - prev[0], nose[1] - prev[1]) if prev is not None else 0.0
             self._calib_last_torso = (torso_mid_x, nose[1])
-            if delta < 0.018:
+            if delta < 0.012:
                 self._calib_stable = True
                 self._calib_samples.append({
+                    "nose_x": nose[0],
                     "nose_y": nose[1],
                     "torso_x": torso_mid_x,
                     "shoulder_w": shoulder_w,
@@ -560,37 +571,44 @@ class VisionTracker:
             self._is_crouching = False
             return
 
+        if self._baseline_nose_x is None:
+            self._baseline_nose_x = nose[0]
         if self._baseline_nose_y is None:
             self._baseline_nose_y = nose[1]
         if self._baseline_torso_x is None:
             self._baseline_torso_x = torso_mid_x
 
         torso_vel = abs(torso_mid_x - self._prev_torso_mid_x) / dt if self._prev_torso_mid_x is not None else 0.0
+        nose_vel = abs(nose[0] - self._prev_nose_x) / dt if self._prev_nose_x is not None else 0.0
         self._prev_torso_mid_x = torso_mid_x
-        if torso_vel < 0.035:
+        self._prev_nose_x = nose[0]
+        if torso_vel < 0.030 and nose_vel < 0.035:
             self._still_timer += dt
         else:
             self._still_timer = 0.0
 
-        sw = max(0.14, self._baseline_shoulder_width)
+        sw = max(0.15, self._baseline_shoulder_width)
         crouch_thresh = max(0.05, sw * 0.36 * (0.70 if self._seat_mode else 1.0))
         self._is_crouching = (nose[1] - self._baseline_nose_y) > crouch_thresh
 
-        head_tilt = (nose[0] - torso_mid_x) * (0.65 if self._seat_mode else 0.35)
-        norm_lean = ((torso_mid_x - self._baseline_torso_x) + head_tilt) / sw
-        deadzone = 0.22 if self._seat_mode else 0.28
+        torso_shift = torso_mid_x - self._baseline_torso_x
+        head_shift = (nose[0] - self._baseline_nose_x) * (0.55 if self._seat_mode else 0.35)
+        norm_lean = (torso_shift + head_shift) / sw
+        deadzone = 0.26 if self._seat_mode else 0.30
         if abs(norm_lean) <= deadzone:
             target_lean = 0.0
             if abs(norm_lean) < deadzone * 0.5:
-                self._baseline_torso_x = 0.995 * self._baseline_torso_x + 0.005 * torso_mid_x
-        elif self._still_timer >= 4.0:
-            k = 1.0 - math.exp(-3.0 * dt)
+                self._baseline_torso_x = 0.994 * self._baseline_torso_x + 0.006 * torso_mid_x
+                self._baseline_nose_x = 0.994 * self._baseline_nose_x + 0.006 * nose[0]
+        elif self._still_timer >= 1.8:
+            k = 1.0 - math.exp(-3.5 * dt)
             self._baseline_torso_x += (torso_mid_x - self._baseline_torso_x) * k
+            self._baseline_nose_x += (nose[0] - self._baseline_nose_x) * k
             target_lean = 0.0
         else:
             sign = 1.0 if norm_lean > 0 else -1.0
             excess = abs(norm_lean) - deadzone
-            rng = 0.42 if self._seat_mode else 0.55
+            rng = 0.45 if self._seat_mode else 0.55
             target_lean = sign * min(1.0, excess / rng)
 
         if target_lean == 0.0:

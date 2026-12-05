@@ -35,6 +35,7 @@ export class VisionTracker {
     this.poseDetected = false;
 
     this._smoothed = {};
+    this._baselineNoseX = null;
     this._baselineNoseY = null;
     this._baselineTorsoX = null;
     this._baselineShoulderWidth = 0.22;
@@ -45,7 +46,7 @@ export class VisionTracker {
     this._bodyMarked = false;
     this._calibCollecting = false;
     this._calibSamples = [];
-    this._calibTargetSamples = 32;
+    this._calibTargetSamples = 36;
     this._calibLastTorso = null;
     this._calibStable = false;
 
@@ -61,6 +62,7 @@ export class VisionTracker {
     this._isCrouching = false;
     this._leanX = 0.0;
     this._prevTorsoMidX = null;
+    this._prevNoseX = null;
     this._stillTimer = 0.0;
     this._leftElbowAngle = 150.0;
     this._rightElbowAngle = 150.0;
@@ -112,6 +114,7 @@ export class VisionTracker {
       return s.length % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
     };
     if (this._calibSamples.length >= 3) {
+      this._baselineNoseX = median(this._calibSamples.map((s) => s.noseX));
       this._baselineNoseY = median(this._calibSamples.map((s) => s.noseY));
       this._baselineTorsoX = median(this._calibSamples.map((s) => s.torsoX));
       this._baselineShoulderWidth = Math.max(0.10, median(this._calibSamples.map((s) => s.shoulderW)));
@@ -126,13 +129,19 @@ export class VisionTracker {
     this._calibSamples.length = 0;
     this._isCrouching = false;
     this._leanX = 0.0;
+    this._stillTimer = 0.0;
     this._leftWristHist.length = 0;
     this._rightWristHist.length = 0;
   }
 
   calibrate() {
-    if (this._smoothed.nose) this._baselineNoseY = this._smoothed.nose[1];
-    else this._baselineNoseY = null;
+    if (this._smoothed.nose) {
+      this._baselineNoseX = this._smoothed.nose[0];
+      this._baselineNoseY = this._smoothed.nose[1];
+    } else {
+      this._baselineNoseX = null;
+      this._baselineNoseY = null;
+    }
     if (this._smoothed.left_shoulder && this._smoothed.right_shoulder) {
       this._baselineTorsoX = 0.5 * (this._smoothed.left_shoulder[0] + this._smoothed.right_shoulder[0]);
       const sw = Math.abs(this._smoothed.left_shoulder[0] - this._smoothed.right_shoulder[0]);
@@ -144,12 +153,14 @@ export class VisionTracker {
     this._calibCollecting = false;
     this._isCrouching = false;
     this._leanX = 0.0;
+    this._stillTimer = 0.0;
     this._leftWristHist.length = 0;
     this._rightWristHist.length = 0;
   }
 
   getBaseline() {
     return {
+      baseline_nose_x: this._baselineNoseX,
       baseline_nose_y: this._baselineNoseY,
       baseline_torso_x: this._baselineTorsoX,
       shoulder_width: this._baselineShoulderWidth,
@@ -158,7 +169,8 @@ export class VisionTracker {
     };
   }
 
-  setBaseline(noseY, torsoX, armSpan = null, shoulderWidth = null, torsoHeight = null) {
+  setBaseline(noseY, torsoX, armSpan = null, shoulderWidth = null, torsoHeight = null, noseX = null) {
+    if (noseX != null) this._baselineNoseX = Number(noseX);
     if (noseY != null) this._baselineNoseY = Number(noseY);
     if (torsoX != null) this._baselineTorsoX = Number(torsoX);
     if (armSpan != null && armSpan > 0.1) this._armSpan = Number(armSpan);
@@ -312,7 +324,6 @@ export class VisionTracker {
   }
 
   _processLandmarks(lm, now) {
-    const alpha = 0.45;
     for (const [name, idx] of Object.entries(LANDMARK_IDX)) {
       const pt = lm[idx];
       if (!pt) continue;
@@ -322,6 +333,9 @@ export class VisionTracker {
       const mx = 1.0 - pt.x;
       const my = pt.y;
       if (this._smoothed[name]) {
+        const delta = Math.hypot(mx - this._smoothed[name][0], my - this._smoothed[name][1]);
+        // Velocity-adaptive EMA: crushes resting jitter, keeps fast punches/tilts crisp
+        const alpha = delta < 0.012 ? 0.18 : (delta < 0.03 ? 0.38 : 0.62);
         this._smoothed[name] = [
           this._smoothed[name][0] * (1 - alpha) + mx * alpha,
           this._smoothed[name][1] * (1 - alpha) + my * alpha,
@@ -359,9 +373,10 @@ export class VisionTracker {
       const prev = this._calibLastTorso;
       const delta = prev ? Math.hypot(torsoMidX - prev[0], nose[1] - prev[1]) : 0.0;
       this._calibLastTorso = [torsoMidX, nose[1]];
-      if (delta < 0.018) {
+      if (delta < 0.012) {
         this._calibStable = true;
         this._calibSamples.push({
+          noseX: nose[0],
           noseY: nose[1],
           torsoX: torsoMidX,
           shoulderW,
@@ -376,43 +391,47 @@ export class VisionTracker {
       return;
     }
 
+    if (this._baselineNoseX === null) this._baselineNoseX = nose[0];
     if (this._baselineNoseY === null) this._baselineNoseY = nose[1];
     if (this._baselineTorsoX === null) this._baselineTorsoX = torsoMidX;
 
-    // Track if the user's torso is completely stationary; only auto-recenter after
-    // 4.0s of stillness so normal 0.3-2.5s tilts/slips are never erased.
+    // Track if BOTH torso and head are stationary; after 1.8s of stillness,
+    // smoothly recenter both baselines so angled posture never causes constant drift.
     const torsoVel = this._prevTorsoMidX !== null ? Math.abs(torsoMidX - this._prevTorsoMidX) / dt : 0.0;
+    const noseVel = this._prevNoseX !== null ? Math.abs(nose[0] - this._prevNoseX) / dt : 0.0;
     this._prevTorsoMidX = torsoMidX;
-    if (torsoVel < 0.035) {
+    this._prevNoseX = nose[0];
+    if (torsoVel < 0.030 && noseVel < 0.035) {
       this._stillTimer += dt;
     } else {
       this._stillTimer = 0.0;
     }
 
-    const sw = Math.max(0.14, this._baselineShoulderWidth);
+    const sw = Math.max(0.15, this._baselineShoulderWidth);
     const crouchThresh = Math.max(0.05, sw * 0.36 * (this._seatMode ? 0.70 : 1.0));
     this._isCrouching = (nose[1] - this._baselineNoseY) > crouchThresh;
 
-    // Combine torso shift + head tilt (nose relative to torso) so tilting your
-    // upper body/head in Seat Mode feels immediate and responsive.
-    const headTilt = (nose[0] - torsoMidX) * (this._seatMode ? 0.65 : 0.35);
-    const normLean = ((torsoMidX - this._baselineTorsoX) + headTilt) / sw;
-    const deadzone = this._seatMode ? 0.22 : 0.28;
+    // Measure torso & head shifts relative to their OWN calibrated baselines (zero bias!)
+    const torsoShift = torsoMidX - this._baselineTorsoX;
+    const headShift = (nose[0] - this._baselineNoseX) * (this._seatMode ? 0.55 : 0.35);
+    const normLean = (torsoShift + headShift) / sw;
+    const deadzone = this._seatMode ? 0.26 : 0.30;
     let targetLean = 0.0;
     if (Math.abs(normLean) <= deadzone) {
       targetLean = 0.0;
       if (Math.abs(normLean) < deadzone * 0.5) {
-        this._baselineTorsoX = 0.995 * this._baselineTorsoX + 0.005 * torsoMidX;
+        this._baselineTorsoX = 0.994 * this._baselineTorsoX + 0.006 * torsoMidX;
+        this._baselineNoseX = 0.994 * this._baselineNoseX + 0.006 * nose[0];
       }
-    } else if (this._stillTimer >= 4.0) {
-      // Only adapt baseline if user moved to a new chair/standing spot and stayed still 4s+
-      const k = 1.0 - Math.exp(-3.0 * dt);
+    } else if (this._stillTimer >= 1.8) {
+      const k = 1.0 - Math.exp(-3.5 * dt);
       this._baselineTorsoX += (torsoMidX - this._baselineTorsoX) * k;
+      this._baselineNoseX += (nose[0] - this._baselineNoseX) * k;
       targetLean = 0.0;
     } else {
       const sign = normLean > 0 ? 1 : -1;
       const excess = Math.abs(normLean) - deadzone;
-      const range = this._seatMode ? 0.42 : 0.55;
+      const range = this._seatMode ? 0.45 : 0.55;
       targetLean = sign * Math.min(1.0, excess / range);
     }
     if (targetLean === 0.0) {
