@@ -2160,7 +2160,7 @@ class MahoragaArena3DGame:
             (config.VIOLET, "BLACK FLASH (10 Hits, 40 EN): 2-Hand Forward Thrust  |  [B]"),
             (config.VIOLET, "4-HIT BLACK FLASH COMBO: L Jab -> R Cross -> L Hook -> Upper"),
             (config.CYAN, "CURSED CLEAVE (30 EN): Horizontal Arm Slash  |  [G]"),
-            (config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Hold Wrists Together 0.8s  |  [Y]"),
+            (config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Lift Only ONE Arm Up 0.8s  |  [Y]"),
             (config.CRIMSON, "DOMAIN EXPANSION (16 Hits, 75 EN): Hold Hands High 0.8s  |  [T]"),
             (config.GOLD, "COMBOS: L+R+HL (Void Burst) | L+R+U (Rising Dragon) | HL+HR+U"),
             ((50, 235, 130), "DEFENSE: Hands at Nose = Guard/Parry  |  Tilt L/R = Slip  |  Drop = Duck"),

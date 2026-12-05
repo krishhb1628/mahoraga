@@ -1532,17 +1532,12 @@ export class MahoragaArena3DGame {
 
     const chargingPurple = snapshot.purpleHoldProgress > 0.04;
     const chargingDomain = snapshot.domainHoldProgress > 0.04;
-    if ((chargingPurple || chargingDomain) && joints.left_shoulder && joints.right_shoulder) {
+    if (chargingDomain && joints.left_shoulder && joints.right_shoulder) {
       const lSh = joints.left_shoulder, rSh = joints.right_shoulder;
       const cc = [0.5 * (lSh[0] + rSh[0]), 0.5 * (lSh[1] + rSh[1]) - 8, 0.5 * (lSh[2] + rSh[2])];
       const fx = Math.sin(this.pYaw), fz = Math.cos(this.pYaw), rx = Math.cos(this.pYaw), rz = -Math.sin(this.pYaw);
-      if (chargingPurple) {
-        joints.left_wrist = [cc[0] + fx * 30 - rx * 6, cc[1] + 4, cc[2] + fz * 30 - rz * 6];
-        joints.right_wrist = [cc[0] + fx * 30 + rx * 6, cc[1] + 4, cc[2] + fz * 30 + rz * 6];
-      } else {
-        joints.left_wrist = [cc[0] + fx * 16 - rx * 14, cc[1] + 42, cc[2] + fz * 16 - rz * 14];
-        joints.right_wrist = [cc[0] + fx * 16 + rx * 14, cc[1] + 42, cc[2] + fz * 16 + rz * 14];
-      }
+      joints.left_wrist = [cc[0] + fx * 16 - rx * 14, cc[1] + 42, cc[2] + fz * 16 - rz * 14];
+      joints.right_wrist = [cc[0] + fx * 16 + rx * 14, cc[1] + 42, cc[2] + fz * 16 + rz * 14];
     }
 
     for (const [side, sx] of [["left", -18], ["right", 18]]) {
@@ -1617,7 +1612,9 @@ export class MahoragaArena3DGame {
 
     if ((chargingPurple || chargingDomain) && joints.left_wrist && joints.right_wrist) {
       const lw = joints.left_wrist, rw = joints.right_wrist;
-      const mc = [0.5 * (lw[0] + rw[0]), 0.5 * (lw[1] + rw[1]), 0.5 * (lw[2] + rw[2])];
+      const mc = chargingPurple
+        ? (lw[1] >= rw[1] ? [lw[0], lw[1] + 18, lw[2]] : [rw[0], rw[1] + 18, rw[2]])
+        : [0.5 * (lw[0] + rw[0]), 0.5 * (lw[1] + rw[1]), 0.5 * (lw[2] + rw[2])];
       if (chargingPurple) {
         const prog = Math.min(1.0, snapshot.purpleHoldProgress);
         const orbitR = Math.max(4.0, 46.0 * (1.0 - prog));
@@ -2033,7 +2030,7 @@ export class MahoragaArena3DGame {
       [config.VIOLET, "BLACK FLASH (10 Hits, 40 EN): 2-Hand Forward Thrust  |  [B]"],
       [config.VIOLET, "4-HIT BLACK FLASH COMBO: L Jab -> R Cross -> L Hook -> Upper"],
       [config.CYAN, "CURSED CLEAVE (30 EN): Horizontal Arm Slash  |  [G]"],
-      [config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Hold Wrists Together 0.8s  |  [Y]"],
+      [config.VIOLET, "HOLLOW PURPLE (22 Hits, 80 EN): Lift Only ONE Arm Up 0.8s  |  [Y]"],
       [config.CRIMSON, "DOMAIN EXPANSION (16 Hits, 75 EN): Hold Both Hands High 0.8s  |  [T]"],
       [config.GOLD, "COMBOS: L+R+HL (Void Burst) | L+R+U (Rising Dragon) | HL+HR+U (Typhoon)"],
       ["#32eb82", "DEFENSE: Hands at Nose = Guard/Parry  |  Tilt L/R = Slip  |  Drop = Duck"],

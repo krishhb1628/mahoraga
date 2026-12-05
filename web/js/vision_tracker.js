@@ -458,11 +458,11 @@ export class VisionTracker {
 
     if (curSpan > 0.1) this._armSpan = 0.92 * this._armSpan + 0.08 * curSpan;
 
-    // Hollow Purple hold (0.8s)
-    const wristsTogether = dist2d(lWr, rWr) < 0.12 &&
-      lWr[1] >= shoulderY - 0.04 && lWr[1] <= shoulderY + 0.22 &&
-      rWr[1] >= shoulderY - 0.04 && rWr[1] <= shoulderY + 0.22;
-    if (wristsTogether && !this._isGuarding) {
+    // Hollow Purple hold (0.8s): ONLY ONE arm lifted up above nose/head
+    const lRaised = lWr[1] < nose[1] - 0.05;
+    const rRaised = rWr[1] < nose[1] - 0.05;
+    const oneArmRaised = (lRaised !== rRaised);
+    if (oneArmRaised && !this._isGuarding) {
       this._purpleHoldTimer += dt;
       if (this._purpleHoldTimer >= config.GESTURE_HOLD_TIME) {
         this._purpleHoldTimer = 0.0;
@@ -475,8 +475,8 @@ export class VisionTracker {
       this._purpleHoldTimer = Math.max(0.0, this._purpleHoldTimer - dt * 2.0);
     }
 
-    // Domain Expansion hold (0.8s)
-    const handsHigh = lWr[1] < nose[1] - 0.04 && rWr[1] < nose[1] - 0.04 && dist2d(lWr, rWr) >= 0.12;
+    // Domain Expansion hold (0.8s): BOTH arms lifted up above nose/head
+    const handsHigh = lRaised && rRaised && dist2d(lWr, rWr) >= 0.12;
     this._bothHandsRaised = lWr[1] < nose[1] - 0.02 && rWr[1] < nose[1] - 0.02;
     if (handsHigh) {
       this._domainHoldTimer += dt;

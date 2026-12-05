@@ -639,13 +639,11 @@ class VisionTracker:
         if cur_span > 0.10:
             self._arm_span = 0.92 * self._arm_span + 0.08 * cur_span
 
-        # Hold Gesture 1 (0.8s): Hollow Purple — both wrists within 0.12 distance at chest center
-        wrists_together_chest = (
-            _dist_2d(l_wr, r_wr) < 0.12
-            and (shoulder_y - 0.04) <= l_wr[1] <= (shoulder_y + 0.20)
-            and (shoulder_y - 0.04) <= r_wr[1] <= (shoulder_y + 0.20)
-        )
-        if wrists_together_chest and not self._is_guarding:
+        # Hold Gesture 1 (0.8s): Hollow Purple — ONLY ONE arm lifted up above nose/head
+        l_raised = l_wr[1] < nose[1] - 0.05
+        r_raised = r_wr[1] < nose[1] - 0.05
+        one_arm_raised = (l_raised != r_raised)
+        if one_arm_raised and not self._is_guarding:
             self._purple_hold_timer += dt
             if self._purple_hold_timer >= config.GESTURE_HOLD_TIME:
                 self._purple_hold_timer = 0.0
@@ -655,10 +653,10 @@ class VisionTracker:
         else:
             self._purple_hold_timer = max(0.0, self._purple_hold_timer - dt * 2.0)
 
-        # Hold Gesture 2 (0.8s): Domain Expansion — both hands raised high in front of face/head
+        # Hold Gesture 2 (0.8s): Domain Expansion — BOTH arms lifted up above nose/head
         hands_raised_high = (
-            l_wr[1] < nose[1] - 0.04
-            and r_wr[1] < nose[1] - 0.04
+            l_raised
+            and r_raised
             and _dist_2d(l_wr, r_wr) >= 0.12
         )
         self._both_hands_raised = l_wr[1] < nose[1] - 0.02 and r_wr[1] < nose[1] - 0.02
