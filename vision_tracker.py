@@ -631,15 +631,25 @@ class VisionTracker:
             self._lean_x = self._lean_x * 0.55 + target_lean * 0.45
 
         target_move_z = 0.0
-        if not self._seat_mode:
-            depth_ratio = (shoulder_w - self._baseline_shoulder_width) / sw
-            if abs(depth_ratio) > 0.15:
-                target_move_z = max(-1.0, min(1.0, ((abs(depth_ratio) - 0.15) / 0.25) * (1.0 if depth_ratio > 0 else -1.0)))
+        if not self._seat_mode and self._still_timer < 1.2:
             if "left_knee" in sm and "right_knee" in sm and self._baseline_knee_y is not None:
                 min_knee_y = min(sm["left_knee"][1], sm["right_knee"][1])
                 if (self._baseline_knee_y - min_knee_y) > sw * 0.26:
-                    target_move_z = max(target_move_z, 0.85)
-        self._move_z = (0.0 if abs(self._move_z) < 0.05 else self._move_z * 0.6) if target_move_z == 0.0 else (self._move_z * 0.5 + target_move_z * 0.5)
+                    target_move_z = 0.85
+            w_ratio = (shoulder_w - self._baseline_shoulder_width) / sw
+            h_ratio = (torso_h - self._baseline_torso_height) / max(0.14, self._baseline_torso_height)
+            if w_ratio > 0.20 and h_ratio > 0.14:
+                target_move_z = max(target_move_z, min(1.0, (w_ratio - 0.20) / 0.25))
+            elif w_ratio < -0.24 and h_ratio < -0.18:
+                target_move_z = -min(1.0, (abs(w_ratio) - 0.24) / 0.25)
+        elif self._still_timer >= 1.5:
+            k = 1.0 - math.exp(-2.5 * dt)
+            self._baseline_shoulder_width += (max(0.10, shoulder_w) - self._baseline_shoulder_width) * k
+            self._baseline_torso_height += (torso_h - self._baseline_torso_height) * k
+            if knee_y is not None and self._baseline_knee_y is not None:
+                self._baseline_knee_y += (knee_y - self._baseline_knee_y) * k
+            target_move_z = 0.0
+        self._move_z = (0.0 if abs(self._move_z) < 0.05 else self._move_z * 0.55) if target_move_z == 0.0 else (self._move_z * 0.5 + target_move_z * 0.5)
 
         # High Guard: both wrists held steady near the nose
         near_nose = (

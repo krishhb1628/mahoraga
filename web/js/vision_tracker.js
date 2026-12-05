@@ -455,21 +455,33 @@ export class VisionTracker {
       this._leanX = this._leanX * 0.55 + targetLean * 0.45;
     }
 
-    // Leg-driven & depth-driven forward/back movement (Standing Mode)
+    // Leg-driven forward/back movement (Standing Mode only, zero backward drift from shoulder rotation)
     let targetMoveZ = 0.0;
-    if (!this._seatMode) {
-      const depthRatio = (shoulderW - this._baselineShoulderWidth) / sw;
-      if (Math.abs(depthRatio) > 0.15) {
-        targetMoveZ = Math.max(-1.0, Math.min(1.0, (Math.abs(depthRatio) - 0.15) / 0.25 * Math.sign(depthRatio)));
-      }
+    if (!this._seatMode && this._stillTimer < 1.2) {
       if (sm.left_knee && sm.right_knee && this._baselineKneeY !== null) {
         const minKneeY = Math.min(sm.left_knee[1], sm.right_knee[1]);
         if ((this._baselineKneeY - minKneeY) > sw * 0.26) {
-          targetMoveZ = Math.max(targetMoveZ, 0.85);
+          targetMoveZ = 0.85;
         }
       }
+      // Require BOTH shoulderW AND torsoH to change together (prevents boxing-stance shoulder turn from walking backward)
+      const wRatio = (shoulderW - this._baselineShoulderWidth) / sw;
+      const hRatio = (torsoH - this._baselineTorsoHeight) / Math.max(0.14, this._baselineTorsoHeight);
+      if (wRatio > 0.20 && hRatio > 0.14) {
+        targetMoveZ = Math.max(targetMoveZ, Math.min(1.0, (wRatio - 0.20) / 0.25));
+      } else if (wRatio < -0.24 && hRatio < -0.18) {
+        targetMoveZ = -Math.min(1.0, (Math.abs(wRatio) - 0.24) / 0.25);
+      }
+    } else if (this._stillTimer >= 1.5) {
+      const k = 1.0 - Math.exp(-2.5 * dt);
+      this._baselineShoulderWidth += (Math.max(0.10, shoulderW) - this._baselineShoulderWidth) * k;
+      this._baselineTorsoHeight += (torsoH - this._baselineTorsoHeight) * k;
+      if (kneeY !== null && this._baselineKneeY !== null) {
+        this._baselineKneeY += (kneeY - this._baselineKneeY) * k;
+      }
+      targetMoveZ = 0.0;
     }
-    this._moveZ = targetMoveZ === 0.0 ? (Math.abs(this._moveZ) < 0.05 ? 0.0 : this._moveZ * 0.6) : (this._moveZ * 0.5 + targetMoveZ * 0.5);
+    this._moveZ = targetMoveZ === 0.0 ? (Math.abs(this._moveZ) < 0.05 ? 0.0 : this._moveZ * 0.55) : (this._moveZ * 0.5 + targetMoveZ * 0.5);
 
     this._isGuarding = dist2d(lWr, nose) < config.GUARD_NOSE_DIST && dist2d(rWr, nose) < config.GUARD_NOSE_DIST;
 
