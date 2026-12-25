@@ -1,4 +1,8 @@
 import * as config from "./config.js";
+import { rustCore } from "./wasm_bridge.js";
+
+const PARTICLE_KIND_TO_ID = { spark: 0, flame: 1, dust: 2, shard: 3, debris: 4, streak: 5 };
+const ID_TO_PARTICLE_KIND = ["spark", "flame", "dust", "shard", "debris", "streak"];
 
 function mulberry32(seed) {
   let a = seed | 0;
@@ -720,6 +724,17 @@ export class ParticleSystem {
   }
 
   emit(p) {
+    if (rustCore.ready) {
+      const col = Array.isArray(p.color) ? p.color : [255, 255, 255];
+      const kindId = PARTICLE_KIND_TO_ID[p.kind] ?? 0;
+      rustCore.exports.particles_emit(
+        p.x, p.y, p.z,
+        p.vx, p.vy, p.vz,
+        col[0], col[1], col[2],
+        p.radius, p.life, kindId, p.spin || 0.0
+      );
+      return;
+    }
     if (this.particles.length >= this.MAX_PARTICLES) this.particles.shift();
     this.particles.push(p);
   }
@@ -797,6 +812,10 @@ export class ParticleSystem {
   }
 
   update(dt) {
+    if (rustCore.ready) {
+      rustCore.exports.particles_update(dt);
+      return;
+    }
     const alive = [];
     const drag = Math.exp(-2.6 * dt);
     for (const p of this.particles) {
@@ -823,6 +842,76 @@ export class ParticleSystem {
   }
 
   render(ctx, camera) {
+    if (rustCore.ready) {
+      const count = rustCore.exports.particles_project(
+        camera._camPos[0], camera._camPos[1], camera._camPos[2],
+        camera._right[0], camera._right[1], camera._right[2],
+        camera._up[0], camera._up[1], camera._up[2],
+        camera._forward[0], camera._forward[1], camera._forward[2],
+        config.FOV_3D * camera.fovMult,
+        config.WIDTH * 0.5,
+        config.HEIGHT * 0.5,
+        camera.shakeX,
+        camera.shakeY,
+        config.NEAR_PLANE_3D
+      );
+      if (count === 0) return;
+      const buf = rustCore.f32Particles(count);
+      ctx.save();
+      for (let i = 0; i < count; i++) {
+        const base = i * 14;
+        const sx = buf[base], sy = buf[base + 1], scale = buf[base + 2];
+        const tailSx = buf[base + 4], tailSy = buf[base + 5], tailOk = buf[base + 6] > 0.5;
+        const ratio = buf[base + 7];
+        const kind = ID_TO_PARTICLE_KIND[Math.round(buf[base + 8])] || "spark";
+        const radius = buf[base + 9];
+        const col = [Math.round(buf[base + 10]), Math.round(buf[base + 11]), Math.round(buf[base + 12])];
+        const spin = buf[base + 13];
+        if (kind === "debris") {
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = 0.85 * ratio;
+          ctx.fillStyle = rgba(col, 1);
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(1, radius * scale * 0.75), 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
+        if (kind === "shard") {
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = 0.9 * ratio;
+          const r = Math.max(2, radius * scale * ratio);
+          ctx.beginPath();
+          for (let k = 0; k < 3; k++) {
+            const px = sx + Math.cos(spin + k * 2.094) * r;
+            const py = sy + Math.sin(spin + k * 2.094) * r;
+            if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.fillStyle = "#0a0a0f";
+          ctx.fill();
+          ctx.strokeStyle = rgba(col, 1);
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          continue;
+        }
+        if (kind === "streak" && tailOk) {
+          ctx.globalCompositeOperation = "lighter";
+          ctx.globalAlpha = 0.65 * ratio;
+          ctx.strokeStyle = rgba(col, 1);
+          ctx.lineWidth = Math.max(1, radius * 0.45 * scale * ratio);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tailSx, tailSy);
+          ctx.stroke();
+        }
+        const spr = this._getGlowSprite(col, Math.max(2, radius * scale * ratio * 0.55));
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = ((kind === "flame" || kind === "dust") ? 0.20 : 0.30) * ratio;
+        ctx.drawImage(spr, sx - spr.width * 0.5, sy - spr.height * 0.5);
+      }
+      ctx.restore();
+      return;
+    }
     ctx.save();
     for (const p of this.particles) {
       const ratio = Math.max(0.05, p.life / p.maxLife);

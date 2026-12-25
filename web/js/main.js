@@ -2069,6 +2069,11 @@ export class MahoragaArena3DGame {
 
     if (this.showMoveGuide) this._drawMoveGuideOverlay();
 
+    ctx.textAlign = "left";
+    ctx.font = "bold 11px Consolas";
+    ctx.fillStyle = rustCore.ready ? "#ff8c42" : "#64748b";
+    ctx.fillText(rustCore.ready ? "ENGINE: RUST WASM" : "ENGINE: JS", 18, config.HEIGHT - 14);
+
     ctx.textAlign = "center";
     ctx.font = "bold 12px Consolas";
     ctx.fillStyle = "#919baf";

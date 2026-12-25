@@ -53,6 +53,11 @@ export const rustCore = {
     return new Float32Array(this.memory.buffer, ptr, 32);
   },
 
+  f32Particles(count) {
+    const ptr = this.exports.get_particles_out_ptr();
+    return new Float32Array(this.memory.buffer, ptr, count * 14);
+  },
+
   readBanner() {
     const ptr = this.exports.get_banner_ptr();
     const len = this.exports.get_banner_len();

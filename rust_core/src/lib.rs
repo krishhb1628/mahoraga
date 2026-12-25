@@ -1,16 +1,21 @@
 pub mod adapter;
 pub mod pose;
+pub mod render_math;
 
 use adapter::{MahoragaAdapter, NUM_MOVES, NUM_TECHS};
 use pose::{PoseProcessor, NUM_JOINTS};
+use render_math::{CameraBasis, Particle, ParticlePool, MAX_PARTICLES, PARTICLE_OUT_STRIDE};
 
 struct CoreState {
     adapter: MahoragaAdapter,
     pose: PoseProcessor,
+    particles: ParticlePool,
+    camera: CameraBasis,
     // Shared linear-memory I/O buffers for zero-copy JS <-> Rust WASM exchange
     raw_landmarks_buf: [f32; NUM_JOINTS * 4],
     smoothed_out_buf: [f32; NUM_JOINTS * 3],
     state_out_buf: [f32; 32],
+    particles_out_buf: Vec<f32>,
     banner_out_buf: [u8; 256],
     banner_len: usize,
     banner_reason: u8, // 0=none, 1=anti_turtle, 2=technique, 3=ngram, 4=resistance, 5=handedness
@@ -21,9 +26,12 @@ impl CoreState {
         Self {
             adapter: MahoragaAdapter::new(),
             pose: PoseProcessor::new(),
+            particles: ParticlePool::new(),
+            camera: CameraBasis::default(),
             raw_landmarks_buf: [0.0; NUM_JOINTS * 4],
             smoothed_out_buf: [0.0; NUM_JOINTS * 3],
             state_out_buf: [0.0; 32],
+            particles_out_buf: vec![0.0; MAX_PARTICLES * PARTICLE_OUT_STRIDE],
             banner_out_buf: [0; 256],
             banner_len: 0,
             banner_reason: 0,
@@ -272,6 +280,98 @@ pub extern "C" fn pose_pop_move() -> u8 {
     }
 }
 
+// ---------- 3D Camera & Particle Pool Exports ----------
+#[no_mangle]
+pub extern "C" fn get_particles_out_ptr() -> *const f32 {
+    unsafe { st().particles_out_buf.as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn particles_clear() {
+    unsafe { st().particles.particles.clear() };
+}
+
+#[no_mangle]
+pub extern "C" fn particles_emit(
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    radius: f32,
+    life: f32,
+    kind: u8,
+    spin: f32,
+) {
+    unsafe {
+        st().particles.emit(Particle {
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            r,
+            g,
+            b,
+            radius,
+            life,
+            max_life: life,
+            kind,
+            spin,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn particles_update(dt: f32) {
+    unsafe { st().particles.update(dt) };
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn particles_project(
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    fov_scale: f32,
+    half_w: f32,
+    half_h: f32,
+    shake_x: f32,
+    shake_y: f32,
+    near_plane: f32,
+) -> usize {
+    unsafe {
+        let s = st();
+        s.camera = CameraBasis {
+            cam_pos: [cam_x, cam_y, cam_z],
+            right: [rx, ry, rz],
+            up: [ux, uy, uz],
+            forward: [fx, fy, fz],
+            fov_scale,
+            half_w,
+            half_h,
+            shake_x,
+            shake_y,
+            near_plane,
+        };
+        s.particles.project_all(&s.camera, &mut s.particles_out_buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::adapter::*;
@@ -374,5 +474,34 @@ mod tests {
         raw[J_L_WRIST] = [0.39, 0.43, -0.60, 0.99];
         p.process_landmarks(&raw, 1.08);
         assert!(p.move_queue.contains(&CODE_L));
+    }
+
+    #[test]
+    fn particle_pool_updates_and_projects() {
+        use super::render_math::*;
+        let mut pool = ParticlePool::new();
+        pool.emit(Particle {
+            x: 0.0,
+            y: 120.0,
+            z: 0.0,
+            vx: 10.0,
+            vy: 20.0,
+            vz: 0.0,
+            r: 255.0,
+            g: 200.0,
+            b: 40.0,
+            radius: 3.0,
+            life: 0.5,
+            max_life: 0.5,
+            kind: 5,
+            spin: 0.0,
+        });
+        pool.update(0.05);
+        assert_eq!(pool.particles.len(), 1);
+        let cam = CameraBasis::default();
+        let mut out = vec![0.0f32; PARTICLE_OUT_STRIDE * 4];
+        let count = pool.project_all(&cam, &mut out);
+        assert_eq!(count, 1);
+        assert!(out[0].is_finite() && out[1].is_finite());
     }
 }
