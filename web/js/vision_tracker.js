@@ -1,4 +1,5 @@
 import * as config from "./config.js";
+import { rustCore, JOINT_ORDER, POSE_CODE_TO_MOVE } from "./wasm_bridge.js";
 
 const LANDMARK_IDX = {
   nose: 0,
@@ -88,9 +89,11 @@ export class VisionTracker {
 
   setSeatMode(enabled) {
     this._seatMode = !!enabled;
+    if (rustCore.ready) rustCore.exports.pose_set_seat_mode(this._seatMode ? 1 : 0);
   }
 
   beginBodyMark() {
+    if (rustCore.ready) rustCore.exports.pose_begin_body_mark();
     this._calibCollecting = true;
     this._calibSamples.length = 0;
     this._calibLastTorso = null;
@@ -100,6 +103,17 @@ export class VisionTracker {
   }
 
   getBodyMarkProgress() {
+    if (rustCore.ready && this._calibCollecting) {
+      return {
+        active: true,
+        sampleCount: Math.round(this._calibProgress * this._calibTargetSamples),
+        targetSamples: this._calibTargetSamples,
+        progress: this._calibProgress || 0.0,
+        poseDetected: this.poseDetected,
+        stable: this._calibStable,
+        shoulderWidth: this._baselineShoulderWidth,
+      };
+    }
     const count = this._calibSamples.length;
     return {
       active: this._calibCollecting,
@@ -113,6 +127,15 @@ export class VisionTracker {
   }
 
   finalizeBodyMark() {
+    if (rustCore.ready) {
+      rustCore.exports.pose_finalize_body_mark();
+      this._calibCollecting = false;
+      this._bodyMarked = true;
+      this._leanX = 0.0;
+      this._moveZ = 0.0;
+      this._isCrouching = false;
+      return;
+    }
     this._calibCollecting = false;
     const median = (arr) => {
       if (!arr.length) return null;
@@ -145,6 +168,7 @@ export class VisionTracker {
   }
 
   calibrate() {
+    if (rustCore.ready) rustCore.exports.pose_recenter_neutral();
     if (this._smoothed.nose) {
       this._baselineNoseX = this._smoothed.nose[0];
       this._baselineNoseY = this._smoothed.nose[1];
@@ -349,6 +373,57 @@ export class VisionTracker {
   }
 
   _processLandmarks(lm, now) {
+    if (rustCore.ready) {
+      const rawBuf = rustCore.f32Raw();
+      for (let i = 0; i < JOINT_ORDER.length; i++) {
+        const pt = lm[LANDMARK_IDX[JOINT_ORDER[i]]];
+        const base = i * 4;
+        if (pt) {
+          rawBuf[base] = pt.x;
+          rawBuf[base + 1] = pt.y;
+          rawBuf[base + 2] = pt.z != null ? pt.z : 0.0;
+          rawBuf[base + 3] = pt.visibility != null ? pt.visibility : 1.0;
+        } else {
+          rawBuf[base] = NaN;
+          rawBuf[base + 1] = NaN;
+          rawBuf[base + 2] = 0.0;
+          rawBuf[base + 3] = 0.0;
+        }
+      }
+      rustCore.exports.pose_process_frame(now);
+      const smBuf = rustCore.f32Smoothed();
+      for (let i = 0; i < JOINT_ORDER.length; i++) {
+        const base = i * 3;
+        const sx = smBuf[base], sy = smBuf[base + 1], sz = smBuf[base + 2];
+        if (Number.isFinite(sx) && Number.isFinite(sy)) {
+          const name = JOINT_ORDER[i];
+          this._smoothed[name] = [sx, sy];
+          this._smoothedZ[name] = sz;
+        }
+      }
+      const st = rustCore.f32State();
+      this.poseDetected = st[0] > 0.5;
+      this._isGuarding = st[1] > 0.5;
+      this._isCrouching = st[2] > 0.5;
+      this._leanX = st[3];
+      this._moveZ = st[4];
+      this._leftElbowAngle = st[5];
+      this._rightElbowAngle = st[6];
+      this._purpleHoldTimer = st[7];
+      this._domainHoldTimer = st[8];
+      this._bothHandsRaised = st[9] > 0.5;
+      this._bodyMarked = st[10] > 0.5;
+      this._calibProgress = st[11];
+      this._calibStable = st[12] > 0.5;
+      this._baselineShoulderWidth = st[13];
+      this._baselineNoseY = st[14];
+      let code;
+      while ((code = rustCore.exports.pose_pop_move()) !== 0) {
+        const mv = POSE_CODE_TO_MOVE[code];
+        if (mv) this._moveQueue.push(mv);
+      }
+      return;
+    }
     const candidates = {};
     for (const [name, idx] of Object.entries(LANDMARK_IDX)) {
       const pt = lm[idx];
@@ -638,7 +713,7 @@ export class VisionTracker {
       this._lastStrikeTime[side] = now;
     } else if (
       (curAngle >= config.ELBOW_EXTEND_MIN_ANGLE && wasBent && speed >= config.JAB_VEL_THRESHOLD * spanScale)
-      || (wasBent && vz <= -0.72 * spanScale && zExtend <= -0.22 && curAngle >= 85.0)
+      || (wasBent && vz <= -0.72 * spanScale && zExtend <= -0.22)
     ) {
       this._moveQueue.push(side === "left" ? "L" : "R");
       this._lastStrikeTime[side] = now;

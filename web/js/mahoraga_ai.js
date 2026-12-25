@@ -1,4 +1,5 @@
 import * as config from "./config.js";
+import { rustCore, MOVE_TO_ID, ID_TO_MOVE, TECH_TO_ID, ATK_ID_TO_NAME } from "./wasm_bridge.js";
 
 const MEMORY_KEY = "mahoraga_memory_v1";
 
@@ -64,11 +65,42 @@ export class MahoragaAdapter {
     return [config.MOVE_NAMES[bestTok] || bestTok, Math.max(0, bestVal)];
   }
 
+  _syncFromRust() {
+    if (!rustCore.ready) return;
+    rustCore.exports.adapter_sync_state();
+    const st = rustCore.f32State();
+    ID_TO_MOVE.forEach((tok, i) => { this.moveResistance[tok] = st[i]; });
+    this.TECHNIQUES.forEach((tech, i) => { this.techniqueResistance[tech] = st[5 + i]; });
+    this.predictedMove = st[9] >= 0 ? (ID_TO_MOVE[Math.round(st[9])] || null) : null;
+    this.predictionConfidence = st[10];
+    this.wheelSpins = Math.round(st[11]);
+    this.wheelFrozenTimer = st[12];
+    this.leftHits = Math.round(st[13]);
+    this.rightHits = Math.round(st[14]);
+    const repLen = Math.round(st[18]);
+    const rep = [];
+    for (let i = 0; i < repLen && i < 3; i++) {
+      const m = ID_TO_MOVE[Math.round(st[19 + i])];
+      if (m) rep.push(m);
+    }
+    this.replicatedCombo = rep;
+  }
+
   freezeWheel(duration = config.DOMAIN_WHEEL_FREEZE) {
+    if (rustCore.ready) {
+      rustCore.exports.adapter_freeze_wheel(duration);
+      this._syncFromRust();
+      return;
+    }
     this.wheelFrozenTimer = Math.max(this.wheelFrozenTimer, duration);
   }
 
   stripResistances() {
+    if (rustCore.ready) {
+      rustCore.exports.adapter_strip_resistances();
+      this._syncFromRust();
+      return;
+    }
     for (const tok of Object.keys(this.moveResistance)) {
       this.moveResistance[tok] = 0.0;
       this._moveMilestonesHit[tok] = 0;
@@ -82,6 +114,11 @@ export class MahoragaAdapter {
   configureLevel(maxRes, resGain) {
     this.maxRes = maxRes;
     this.resGain = resGain;
+    if (rustCore.ready) {
+      rustCore.exports.adapter_configure_level(maxRes, resGain);
+      this._syncFromRust();
+      return;
+    }
     for (const tok of Object.keys(this.moveResistance)) {
       this.moveResistance[tok] = Math.min(this.maxRes, this.moveResistance[tok]);
       this._moveMilestonesHit[tok] = Math.floor(this.moveResistance[tok] / config.ADAPTATION_MILESTONE_STEP);
@@ -92,6 +129,10 @@ export class MahoragaAdapter {
   }
 
   reset(clearMemory = false) {
+    if (rustCore.ready) {
+      rustCore.exports.adapter_reset(clearMemory ? 1 : 0);
+      this._syncFromRust();
+    }
     this._recentMoves = [];
     this._comboHistory = [];
     this.replicatedCombo = [];
@@ -164,6 +205,15 @@ export class MahoragaAdapter {
   }
 
   popWheelSpins() {
+    if (rustCore.ready) {
+      const out = [];
+      while (rustCore.exports.adapter_pop_spin() !== 0) {
+        const spin = rustCore.readBanner();
+        out.push(spin);
+        this.adaptationLog.push([this._elapsedTime, spin.bannerText.replace("WHEEL SPIN: ", ""), Math.round(this.wheelSpins * 12.5)]);
+      }
+      return out;
+    }
     const out = this._pendingSpins.slice();
     this._pendingSpins = [];
     return out;
@@ -171,6 +221,11 @@ export class MahoragaAdapter {
 
   update(dt, isGuarding) {
     this._elapsedTime += dt;
+    if (rustCore.ready) {
+      const triggered = rustCore.exports.adapter_update(dt, isGuarding ? 1 : 0) !== 0;
+      this._syncFromRust();
+      return triggered;
+    }
     if (this.wheelFrozenTimer > 0.0) this.wheelFrozenTimer = Math.max(0.0, this.wheelFrozenTimer - dt);
     if (this._antiTurtleCooldown > 0.0) this._antiTurtleCooldown = Math.max(0.0, this._antiTurtleCooldown - dt);
     if (isGuarding) this._guardSamples.push([this._elapsedTime, dt]);
@@ -201,6 +256,19 @@ export class MahoragaAdapter {
   }
 
   registerTechnique(techName, baseDamage) {
+    if (rustCore.ready && techName in TECH_TO_ID) {
+      rustCore.exports.adapter_register_technique(TECH_TO_ID[techName], baseDamage);
+      const st = rustCore.f32State();
+      const out = {
+        parried: st[0] > 0.5,
+        immune: st[1] > 0.5,
+        damageDealt: st[2],
+        resistanceApplied: st[3],
+        counterTriggered: st[4] > 0.5,
+      };
+      this._syncFromRust();
+      return out;
+    }
     const curRes = this.techniqueResistance[techName] || 0.0;
     const immune = curRes >= 0.999;
     const damageDealt = immune ? 0.0 : baseDamage * (1.0 - curRes);
@@ -220,6 +288,19 @@ export class MahoragaAdapter {
   }
 
   registerStrike(token, baseDamage) {
+    if (rustCore.ready && token in MOVE_TO_ID) {
+      rustCore.exports.adapter_register_strike(MOVE_TO_ID[token], baseDamage);
+      const st = rustCore.f32State();
+      const out = {
+        parried: st[0] > 0.5,
+        immune: st[1] > 0.5,
+        damageDealt: st[2],
+        resistanceApplied: st[3],
+        counterTriggered: st[4] > 0.5,
+      };
+      this._syncFromRust();
+      return out;
+    }
     const parried = this.predictedMove === token && this.predictionConfidence > config.NGRAM_CONFIDENCE_THRESHOLD;
     const moveRes = this.moveResistance[token] || 0.0;
     const handBonus = this._getHandResistanceBonus(token);
@@ -350,6 +431,12 @@ export class MahoragaAdapter {
   }
 
   chooseAttackStrategy(isGuarding, dist, roll) {
+    if (rustCore.ready) {
+      const packed = rustCore.exports.adapter_choose_attack(isGuarding ? 1 : 0, dist, roll);
+      const atk = ATK_ID_TO_NAME[(packed >> 8) & 0xff] || "BLUE";
+      const arm = (packed & 0xff) === 1 ? "LEFT" : "RIGHT";
+      return [atk, arm];
+    }
     const guardSec = this.getGuardWindowSeconds();
     const [side, ratio] = this.getHandBias();
     const preferredArm = (side === "LEFT" && ratio >= config.HAND_BIAS_THRESHOLD)

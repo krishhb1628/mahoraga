@@ -3,6 +3,7 @@ import { MahoragaAdapter } from "./mahoraga_ai.js";
 import { CinematicCamera, DrawQueue3D, ParticleSystem, rgba } from "./renderer_3d.js";
 import { SoundSynth } from "./sound_synth.js";
 import { VisionTracker } from "./vision_tracker.js";
+import { initRustCore, rustCore } from "./wasm_bridge.js";
 
 const CALIB_KEY = "calib_profile_v3";
 const LEADERBOARD_KEY = "mahoraga_leaderboard_v1";
@@ -37,6 +38,13 @@ export class MahoragaArena3DGame {
     this.tracker = new VisionTracker(this.videoEl);
     this.tracker.start();
     this.adapter = new MahoragaAdapter();
+    initRustCore().then((ok) => {
+      if (ok) {
+        const cfg = this.levelCfg;
+        this.adapter.configureLevel(cfg.max_res, cfg.res_gain);
+        this.tracker.setSeatMode(this.seatMode);
+      }
+    });
 
     this.keyboardMode = false;
     this.autoFallbackNoticed = false;
